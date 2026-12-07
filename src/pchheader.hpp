@@ -8,6 +8,7 @@
 #include <csignal>
 #include <fcntl.h>
 #include <ftw.h>
+#include <functional>
 #include <iostream>
 #include <jsoncons/json.hpp>
 #include <libgen.h>
@@ -16,6 +17,7 @@
 #include <string>
 #include <string_view>
 #include <sqlite3.h>
+#include <tuple>
 #include <sys/mount.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>

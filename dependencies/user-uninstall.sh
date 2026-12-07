@@ -181,19 +181,52 @@ nft delete table ip6 docker_filter_$user_id 2>/dev/null || true
 echo "Deleting contract user '$contract_user'"
 userdel "$contract_user"
 
-# Remove NPMplus entries recorded as data BEFORE running cleanup_script / deleting sashi_meta_dir (never follows symlinks).
+# Remove NPMplus proxy hosts recorded as data BEFORE running cleanup_script / deleting sashi_meta_dir (never follows symlinks).
+# Always verify each proxy host's forward_host:forward_port still points to THIS Evernode host and
+# THIS instance's gp_tcp_port_start before deleting, preventing cross-host clashes on shared NPMplus.
+# Certificates are intentionally never deleted on uninstall (may be shared/wildcard or Let's Encrypt rate-limited).
+expected_port=""
+if [[ "${gp_tcp_port_start:-}" =~ ^[0-9]+$ ]]; then
+    expected_port="$gp_tcp_port_start"
+elif [ -f "$sashi_meta_dir/env.vars" ] && [ ! -L "$sashi_meta_dir/env.vars" ]; then
+    expected_port=$(grep -m1 '^EXTERNAL_GPTCP1_PORT=' "$sashi_meta_dir/env.vars" 2>/dev/null | cut -d'=' -f2 | tr -dc '0-9' || true)
+elif [ -f "$sashi_meta_dir/ssl.env" ] && [ ! -L "$sashi_meta_dir/ssl.env" ]; then
+    expected_port=$(grep -m1 '^web_port=' "$sashi_meta_dir/ssl.env" 2>/dev/null | cut -d'=' -f2 | tr -dc '0-9' || true)
+fi
+local_ips=$(hostname -I 2>/dev/null | xargs || true)
+local_primary_ip=$(cut -d' ' -f1 <<< "$local_ips")
+
 for npm_res_file in "$npm_resources_meta" "$npm_resources_legacy"; do
     if [ -f "$npm_res_file" ] && [ ! -L "$npm_res_file" ]; then
         npm_url=$(jq -r ".proxy.npm_url | select( . != null )" "$MBXRPL_CONFIG" 2>/dev/null)
         npm_token_path=$(jq -r ".proxy.npm_tokenPath | select( . != null )" "$MBXRPL_CONFIG" 2>/dev/null)
         [ -n "$npm_token_path" ] && npm_token=$(jq -r ".npm.token | select( . != null )" "$npm_token_path" 2>/dev/null)
         if [ -n "$npm_url" ] && [ -n "$npm_token" ]; then
-            echo "Removing the NPMplus proxy hosts and certificates of the instance ($npm_res_file)."
-            # Reverse order removes proxy hosts before the certificates they use.
-            head -c 65536 "$npm_res_file" | grep -xE '(proxy-hosts|certificates) [0-9]{1,10}' | sort -ur | head -n 100 | while read -r npm_type npm_id; do
-                http_code=$(curl -k -s -m 15 -o /dev/null -w "%{http_code}" -X DELETE -H "Content-Type: application/json; charset=UTF-8" -H "Authorization: Bearer $npm_token" -H "cookie: __Host-Http-token=$npm_token" "$npm_url/api/nginx/$npm_type/$npm_id" 2>/dev/null || echo "err")
-                echo "NPMplus DELETE $npm_type/$npm_id -> HTTP $http_code"
-            done
+            echo "Removing verified NPMplus proxy hosts of the instance ($npm_res_file)."
+            while read -r _ npm_id; do
+                if [[ ! "$expected_port" =~ ^[0-9]+$ ]] || [ -z "$local_ips" ]; then
+                    echo "Warning: Cannot verify local IP/port (${local_primary_ip:-?}:${expected_port:-?}); skipping NPMplus DELETE proxy-hosts/$npm_id."
+                    continue
+                fi
+                ph_resp=$(curl -k -s -m 15 -w $'\n%{http_code}' -X GET -H "Content-Type: application/json; charset=UTF-8" -H "Authorization: Bearer $npm_token" -H "cookie: __Host-Http-token=$npm_token" "$npm_url/api/nginx/proxy-hosts/$npm_id" 2>/dev/null || printf '\nerr')
+                ph_code="${ph_resp##*$'\n'}"
+                ph_body="${ph_resp%$'\n'*}"
+                if [ "$ph_code" == "404" ]; then
+                    echo "NPMplus proxy-hosts/$npm_id already absent (HTTP 404); skipping."
+                    continue
+                elif [ "$ph_code" != "200" ]; then
+                    echo "Warning: Could not verify NPMplus proxy-hosts/$npm_id (HTTP $ph_code); skipping DELETE to protect potential cross-host proxy."
+                    continue
+                fi
+                ph_host=$(jq -r '.forward_host // empty' <<< "$ph_body" 2>/dev/null || true)
+                ph_port=$(jq -r '.forward_port // empty' <<< "$ph_body" 2>/dev/null || true)
+                if [ -n "$ph_host" ] && [[ " $local_ips " == *" $ph_host "* ]] && [ "$ph_port" == "$expected_port" ]; then
+                    http_code=$(curl -k -s -m 15 -o /dev/null -w "%{http_code}" -X DELETE -H "Content-Type: application/json; charset=UTF-8" -H "Authorization: Bearer $npm_token" -H "cookie: __Host-Http-token=$npm_token" "$npm_url/api/nginx/proxy-hosts/$npm_id" 2>/dev/null || echo "err")
+                    echo "NPMplus DELETE proxy-hosts/$npm_id (verified ${ph_host}:${ph_port}) -> HTTP $http_code"
+                else
+                    echo "Skipping NPMplus DELETE proxy-hosts/$npm_id: forward target ${ph_host:-?}:${ph_port:-?} does not match this instance (${local_primary_ip:-?}:${expected_port})."
+                fi
+            done < <(head -c 65536 "$npm_res_file" | grep -xE 'proxy-hosts [0-9]{1,10}' | sort -ur | head -n 100)
         else
             echo "Warning: NPMplus url or token missing; could not remove entries from $npm_res_file."
         fi

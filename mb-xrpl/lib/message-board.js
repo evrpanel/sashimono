@@ -9,6 +9,7 @@ const path = require('path');
 const { UtilHelper } = require('./util-helper');
 
 const LEASE_ID_REG_EXP = /^[0-9A-F]{64}$/;
+const XRPL_ADDRESS_REG_EXP = /^r[1-9A-HJ-NP-Za-km-z]{24,34}$/;
 
 const LeaseStatus = {
     ACQUIRING: 'Acquiring',
@@ -857,34 +858,123 @@ class MessageBoard {
             console.warn(`Could not read timeouts from ${this.sashiConfigPath}, using defaults.`);
         }
 
-        const configuredAcquire = Number(sashiTimeouts?.acquire_lease_secs);
+        const inRange = (v) => Number.isFinite(v) && v >= appenv.MIN_TIMEOUT_SECS && v <= appenv.MAX_TIMEOUT_SECS;
+
+        const configuredPull = Number(sashiTimeouts?.docker_pull_secs);
+        const configuredCreate = Number(sashiTimeouts?.docker_create_secs);
         const configuredWait = Number(sashiTimeouts?.acquire_wait_secs);
+        const rawAcquire = sashiTimeouts?.acquire_lease_secs;
+        const configuredAcquire = (rawAcquire === undefined || rawAcquire === null) ? NaN : Number(rawAcquire);
 
-        // Honor explicit sa.cfg timeouts (allowing hosts to configure shorter or longer windows);
-        // fall back to default 8m / 4m (or on-ledger leaseAcquireWindow ratio if larger) when unset.
-        const acquireTimeoutSecs = (Number.isFinite(configuredAcquire) && configuredAcquire >= 10)
-            ? configuredAcquire
-            : Math.max(
-                this.hostClient.config.leaseAcquireWindow * appenv.ACQUIRE_LEASE_TIMEOUT_THRESHOLD,
-                appenv.DEFAULT_ACQUIRE_LEASE_TIMEOUT_SECS
-            );
+        const dockerPullSecs = inRange(configuredPull) ? configuredPull : appenv.DEFAULT_DOCKER_PULL_TIMEOUT_SECS;
+        const dockerCreateSecs = inRange(configuredCreate) ? configuredCreate : appenv.DEFAULT_DOCKER_CREATE_TIMEOUT_SECS;
 
-        const waitTimeoutSecs = (Number.isFinite(configuredWait) && configuredWait >= 10)
+        const waitTimeoutSecs = inRange(configuredWait)
             ? configuredWait
             : Math.max(
                 this.hostClient.config.leaseAcquireWindow * appenv.ACQUIRE_LEASE_WAIT_TIMEOUT_THRESHOLD,
                 appenv.DEFAULT_ACQUIRE_LEASE_WAIT_TIMEOUT_SECS
             );
 
-        return { acquireTimeoutSecs, waitTimeoutSecs };
+        // acquire_lease_secs === 0 (default) means step-driven: each phase enforces its own timeout
+        // so slow-but-successful image pulls/loads/creates are never discarded after succeeding.
+        // Hosts may set a positive value in [MIN_TIMEOUT_SECS, MAX_TIMEOUT_SECS] to enforce a hard total cap.
+        let acquireTimeoutSecs = appenv.DEFAULT_ACQUIRE_LEASE_TIMEOUT_SECS;
+        if (configuredAcquire === 0) {
+            acquireTimeoutSecs = 0;
+        } else if (inRange(configuredAcquire)) {
+            acquireTimeoutSecs = configuredAcquire;
+            if (acquireTimeoutSecs < (dockerPullSecs + dockerCreateSecs)) {
+                console.warn(`Configured timeouts.acquire_lease_secs (${acquireTimeoutSecs}s) is smaller than docker_pull_secs + docker_create_secs (${dockerPullSecs + dockerCreateSecs}s); slow creations may be aborted after succeeding. Set 0 for step-driven mode.`);
+            }
+        }
+
+        // Orphan-pruning ceiling used to reap truly crashed/hung ACQUIRING records in sqlite.
+        const stepDerivedTotalSecs = waitTimeoutSecs + (dockerPullSecs * 2) + dockerCreateSecs + 120;
+        const orphanTimeoutSecs = (acquireTimeoutSecs > 0)
+            ? acquireTimeoutSecs
+            : Math.max(
+                this.hostClient.config.leaseAcquireWindow * appenv.ACQUIRE_LEASE_TIMEOUT_THRESHOLD,
+                stepDerivedTotalSecs
+            );
+
+        return { acquireTimeoutSecs, waitTimeoutSecs, orphanTimeoutSecs };
+    }
+
+    // Parses opt-in --extend-- and --access-- tag switches from an instance's image string.
+    // Default is owner-only. Supports:
+    //   --extend--all         : any wallet may pay EVR to extend the lease
+    //   --extend--<rAddress>  : repeatable allowlist of XRPL addresses allowed to extend
+    //   --extend--access      : links all --access--<rAddress> wallets into the extend allowlist
+    #parseExtendPolicy(imageName) {
+        const policy = { allowAll: false, allowedAddresses: new Set() };
+        if (typeof imageName !== 'string' || !imageName.includes('--'))
+            return policy;
+
+        const parts = imageName.split('--');
+        const accessAddresses = new Set();
+        let linkAccess = false;
+
+        for (let i = 1; i < parts.length; i += 2) {
+            const key = (parts[i] || '').trim().toLowerCase();
+            const val = (parts[i + 1] || '').trim();
+            if (!key || !val) continue;
+
+            if (key === 'extend') {
+                const lowerVal = val.toLowerCase();
+                if (lowerVal === 'all') {
+                    policy.allowAll = true;
+                } else if (lowerVal === 'access') {
+                    linkAccess = true;
+                } else if (XRPL_ADDRESS_REG_EXP.test(val)) {
+                    policy.allowedAddresses.add(val);
+                }
+            } else if (key === 'access') {
+                if (XRPL_ADDRESS_REG_EXP.test(val)) {
+                    accessAddresses.add(val);
+                }
+            }
+        }
+
+        if (linkAccess) {
+            for (const addr of accessAddresses)
+                policy.allowedAddresses.add(addr);
+        }
+
+        return policy;
+    }
+
+    // Determines whether payerAddress is authorized to extend hostingToken.
+    // The URIToken owner is always authorized; non-owners are authorized only when
+    // permitted by the instance's opt-in --extend-- image tag switches.
+    async #isExtendAuthorized(hostingToken, payerAddress) {
+        if (!hostingToken || !hostingToken.Owner || hostingToken.Owner === this.hostClient.xrplAcc.address)
+            return false;
+        if (hostingToken.Owner === payerAddress)
+            return true;
+
+        let imageName = null;
+        try {
+            this.sashiDb.open();
+            const rows = await this.sashiDb.getValues(this.sashiTable, { name: hostingToken.index });
+            const activeRow = rows?.find(row => row.status !== 'destroyed') || rows?.[0];
+            imageName = activeRow?.image_name || null;
+        } catch (err) {
+            console.error(`Failed to read instance image for extend policy (${hostingToken.index}):`, err);
+        } finally {
+            try { this.sashiDb.close(); } catch (_) {}
+        }
+
+        const policy = this.#parseExtendPolicy(imageName);
+        return policy.allowAll || policy.allowedAddresses.has(payerAddress);
     }
 
     async #pruneOrphanLeases(isStartup = false) {
         // Note: If this is soft deletion we need to handle the destroyed status and replace deleteLeaseRecord with changing the status.
 
         // Get the records which are created before an acquire timeout x 2.
-        const { acquireTimeoutSecs } = this.#getAcquireTimeouts();
-        const timeoutSecs = acquireTimeoutSecs * 2;
+        const { orphanTimeoutSecs } = this.#getAcquireTimeouts();
+        const timeoutSecs = orphanTimeoutSecs * 2;
         const timeMargin = new Date(Date.now() - (1000 * timeoutSecs));
 
         this.sashiDb.open();
@@ -1378,10 +1468,9 @@ class MessageBoard {
 
                 // Number of validated ledgers passed while the instance is created.
                 diff = evernode.UtilHelpers.getCurrentUnixTime() - startingValidatedTime;
-                // Give-up the acquiring process if instance creation exceeds the configured acquire timeout.
-                threshold = acquireTimeoutSecs;
-                if (diff > threshold) {
-                    console.error(`Instance creation timeout. Took: ${diff} seconds. Threshold: ${threshold} seconds`);
+                // Only abort a completed creation if the host explicitly configured a hard total acquire cap (> 0).
+                if (acquireTimeoutSecs > 0 && diff > acquireTimeoutSecs) {
+                    console.error(`Instance creation timeout. Took: ${diff} seconds. Threshold: ${acquireTimeoutSecs} seconds`);
                     // Update the lease status of the request to 'SashiTimeout'.
                     await this.updateLeaseStatus(acquireRefId, LeaseStatus.SASHI_TIMEOUT);
                     await this.destroyInstance(createRes.content.name, leaseIndex, instanceOutboundIPAddress);
@@ -1436,10 +1525,11 @@ class MessageBoard {
                             if (instanceRequirements?.messageKey) {
                                 options = { messageKey: instanceRequirements.messageKey };
                             } else {
-                                // Fallback to unencrypted (0x00) base64 memo if the tenant has no on-ledger MessageKey
-                                // (e.g. Xaman / hardware wallets without family-seed access); clients pass 0x00 straight through.
+                                // Fallback to unencrypted (0x00) base64 memo ONLY when lookup succeeded and the tenant
+                                // genuinely has no on-ledger MessageKey (e.g. Xaman / hardware wallets). Do not swallow
+                                // transient RPC/network errors into an unencrypted pass-through.
                                 const tenantAcc = new evernode.XrplAccount(tenantAddress, null, { xrplApi: this.xrplApi });
-                                const onLedgerMsgKey = await tenantAcc.getMessageKey().catch(() => null);
+                                const onLedgerMsgKey = await tenantAcc.getMessageKey();
                                 if (!onLedgerMsgKey) {
                                     console.log(`Tenant ${tenantAddress} has no on-ledger MessageKey; using unencrypted acquireSuccess pass-through.`);
                                     options = { messageKey: 'none' };
@@ -1519,7 +1609,7 @@ class MessageBoard {
             // Update last watched ledger sequence number.
             await this.updateLastIndexRecord(r.transaction.LedgerIndex);
 
-            if (!hostingToken || hostingToken.Owner !== tenantAddress)
+            if (!hostingToken || !(await this.#isExtendAuthorized(hostingToken, tenantAddress)))
                 throw "The URIToken ownership verification was failed in the lease extension process";
 
             const uriInfo = evernode.UtilHelpers.decodeLeaseTokenUri(hostingToken.URI);
@@ -1539,7 +1629,10 @@ class MessageBoard {
             if (!instance)
                 throw "No relevant instance was found to perform the lease extension";
 
-            console.log(`Received extend lease from ${tenantAddress}`);
+            if (hostingToken.Owner === tenantAddress)
+                console.log(`Received extend lease from ${tenantAddress}`);
+            else
+                console.log(`Received delegated extend lease from ${tenantAddress} for owner ${hostingToken.Owner}`);
 
             let expiryItemFound = false;
 

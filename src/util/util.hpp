@@ -65,6 +65,23 @@ namespace util
 
     int execute_bash_cmd(const char *command, char *output, const int output_len);
 
+    // POSIX single-quote escaping and container/instance input validators.
+    std::string shell_quote(std::string_view s);
+
+    bool is_valid_sashi_username(std::string_view username);
+
+    bool is_valid_docker_image_ref(std::string_view ref);
+
+    bool is_valid_cap_name(std::string_view cap);
+
+    bool is_valid_host_mapping(std::string_view mapping);
+
+    bool is_valid_secret_name(std::string_view s);
+
+    bool is_valid_device_path(std::string_view dev);
+
+    bool is_valid_volume_spec(std::string_view spec, std::string &src, std::string &dst);
+
 } // namespace util
 
 #endif

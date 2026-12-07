@@ -32,9 +32,26 @@
     repo_name="evernode-resources"
     desired_branch="main"
 
+    # Release artifact repository (defaults to EvernodeXRPL/evernode-resources; fork/prerelease
+    # builds can point release_repo_* at their own repo while keeping definitions.json & license
+    # on EvernodeXRPL/evernode-resources).
+    release_repo_owner="EvernodeXRPL"
+    release_repo_name="evernode-resources"
+    release_allow_prerelease="false"
+
     # Reputation modes : 0 - "none", 1 - "OneToOne", 2 - "OneToMany"
     is_fresh_reputation_acc=false
     reputation_account_mode=0
+
+    function fetch_latest_release_json() {
+        if [ -n "${RELEASE_TAG:-}" ]; then
+            curl -fsSL "https://api.github.com/repos/$release_repo_owner/$release_repo_name/releases/tags/$RELEASE_TAG" 2>/dev/null || true
+        elif [ "$release_allow_prerelease" = "true" ]; then
+            curl -fsSL "https://api.github.com/repos/$release_repo_owner/$release_repo_name/releases?per_page=10" 2>/dev/null | jq -c '[.[] | select(.draft == false)][0] // empty' 2>/dev/null || true
+        else
+            curl -fsSL "https://api.github.com/repos/$release_repo_owner/$release_repo_name/releases/latest" 2>/dev/null || true
+        fi
+    }
 
     # Optional local package override (e.g. LOCAL_INSTALLER_DIR=/path/to/build ./setup.sh update)
     # for testing locally built installer.tar.gz + setup-jshelper.tar.gz before publishing a release.
@@ -46,11 +63,10 @@
         fi
         latest_version="local"
     else
-        latest_version_endpoint="https://api.github.com/repos/$repo_owner/$repo_name/releases/latest"
-        latest_version_data=$(curl -s "$latest_version_endpoint")
-        latest_version=$(echo "$latest_version_data" | jq -r '.tag_name')
+        latest_version_data=$(fetch_latest_release_json)
+        latest_version=$(echo "$latest_version_data" | jq -r '.tag_name // empty' 2>/dev/null || true)
         if [ -z "$latest_version" ] || [ "$latest_version" = "null" ]; then
-            echo "Failed to retrieve latest version data."
+            echo "Failed to retrieve latest version data from $release_repo_owner/$release_repo_name."
             exit 1
         fi
     fi
@@ -59,7 +75,7 @@
     issues_repo="evernode-host"
     report_url="https://github.com/$repo_owner/$issues_repo/issues"
 
-    resource_storage="https://github.com/$repo_owner/$repo_name/releases/download/$latest_version"
+    resource_storage="https://github.com/$release_repo_owner/$release_repo_name/releases/download/$latest_version"
     licence_url="https://raw.githubusercontent.com/$repo_owner/$repo_name/$desired_branch/license/evernode-license.pdf"
     config_url="https://raw.githubusercontent.com/$repo_owner/$repo_name/$desired_branch/definitions/definitions.json"
     setup_script_url="$resource_storage/setup.sh"
@@ -164,11 +180,16 @@
         fi
 
         echo -en $prompt "$choiceDisplay "
-        local yn=""
-        read yn </dev/tty
+        local yn="$defaultChoice"
+        if [ "${interactive:-true}" == "true" ]; then
+            yn=""
+            read yn </dev/tty
+        else
+            echo "$yn"
+        fi
 
         # Default choice is 'y'
-        [ -z $yn ] && yn="$defaultChoice"
+        [ -z "$yn" ] && yn="$defaultChoice"
         while ! [[ $yn =~ ^[Yy|Nn]$ ]]; do
             read -ep "'y' or 'n' expected: " yn </dev/tty
         done
@@ -223,7 +244,7 @@
             echo "$evernode is already installed on your host. You cannot deregister without uninstalling. Use the 'evernode' command to manage your host." &&
             exit 1
 
-        [ "$1" != "uninstall" ] && [ "$1" != "status" ] && [ "$1" != "list" ] && [ "$1" != "update" ] && [ "$1" != "log" ] && [ "$1" != "applyssl" ] && [ "$1" != "transfer" ] && [ "$1" != "config" ] && [ "$1" != "delete" ] && [ "$1" != "governance" ] && [ "$1" != "regkey" ] && [ "$1" != "offerlease" ] && [ "$1" != "reputationd" ] &&
+        [ "$1" != "uninstall" ] && [ "$1" != "status" ] && [ "$1" != "list" ] && [ "$1" != "update" ] && [ "$1" != "log" ] && [ "$1" != "applyssl" ] && [ "$1" != "transfer" ] && [ "$1" != "config" ] && [ "$1" != "delete" ] && [ "$1" != "governance" ] && [ "$1" != "regkey" ] && [ "$1" != "offerlease" ] && [ "$1" != "reputationd" ] && [ "$1" != "hosthardening" ] &&
             echomult "$evernode host management tool
                 \nYour have $evernode installed on your machine.
                 \nSupported commands:
@@ -239,7 +260,8 @@
                 \ngovernance - Governance candidate management.
                 \nregkey - Regular key management.
                 \nofferlease - Create Lease offers for the instances.
-                \nreputationd - opt-in / opt-out for the Evernode reputation for reward distribution." &&
+                \nreputationd - opt-in / opt-out for the Evernode reputation for reward distribution.
+                \nhosthardening - Manage and inspect host-level OS hardening (AppArmor & Yama ptrace)." &&
             exit 1
     else
         [ "$1" != "install" ] && [ "$1" != "transfer" ] && [ "$1" != "deregister" ] &&
@@ -343,18 +365,56 @@
         local osversion=$(grep -ioP '^VERSION_ID=\K.+' /etc/os-release)
 
         local errors=""
-        ([ "$os" != "ubuntu" ] || ([ "$osversion" != '"20.04"' ] && [ "$osversion" != '"24.04"' ])) && errors=" OS: $os $osversion (required: Ubuntu 20.04 or 24.04)\n"
+        ([ "$os" != "ubuntu" ] || ([ "$osversion" != '"20.04"' ] && [ "$osversion" != '"22.04"' ] && [ "$osversion" != '"24.04"' ])) && errors=" OS: $os $osversion (required: Ubuntu 20.04, 22.04, or 24.04)\n"
         [ $ramKB -lt 2000000 ] && errors="$errors RAM: $(GB $ramKB) (required: 2 GB RAM)\n"
         [ $swapKB -lt 2000000 ] && errors="$errors Swap: $(GB $swapKB) (required: 2 GB Swap)\n"
         [ $diskKB -lt 4000000 ] && errors="$errors Disk space (/home): $(GB $diskKB) (required: 4 GB)\n"
 
         if [ -z "$errors" ]; then
             echo "System check complete. Your system is capable of becoming an $evernode host."
+            show_ubuntu_migration_notice
         else
             echomult "Your system does not meet following $evernode system requirements:\n $errors"
-            echomult "$evernode host registration requires Ubuntu 20.04 or 24.04 with minimum 2 GB RAM,
+            echomult "$evernode host registration requires Ubuntu 20.04, 22.04, or 24.04 with minimum 2 GB RAM,
             2 GB Swap and 4 GB free disk space for /home. Aborting setup."
             exit 1
+        fi
+    }
+
+    function show_ubuntu_migration_notice() {
+        local os=$(grep -ioP '^ID=\K.+' /etc/os-release 2>/dev/null | tr -d '"')
+        local osversion=$(grep -ioP '^VERSION_ID=\K.+' /etc/os-release 2>/dev/null | tr -d '"')
+        if [ "$os" != "ubuntu" ]; then
+            return 0
+        fi
+        if [ "$osversion" == "20.04" ] || [ "$osversion" == "22.04" ]; then
+            echo ""
+            echo "================================================================================"
+            if [ "$osversion" == "20.04" ]; then
+                echo "NOTICE: This host is running Ubuntu 20.04 LTS (standard support ended May 2025)."
+            else
+                echo "NOTICE: This host is running Ubuntu 22.04 LTS."
+            fi
+            echo "$evernode installs and updates normally on Ubuntu $osversion, but migrating to"
+            echo "Ubuntu 24.04 LTS is recommended for long-term security updates, cgroup v2,"
+            echo "and AppArmor 4.0."
+            echo ""
+            echo "Recommended (zero-risk) migration path when ready:"
+            echo "  1. Provision a fresh Ubuntu 24.04 LTS VM/server."
+            echo "  2. Migrate your host cleanly using:  evernode transfer"
+            echo ""
+            echo "In-place upgrade (advanced — snapshot/backup VM first & run from local console):"
+            echo "  1. Temporarily remove AppArmor profiles: evernode hosthardening remove"
+            if [ "$osversion" == "20.04" ]; then
+                echo "  2. Upgrade 20.04 -> 22.04 -> 24.04 (two hops, reboot after each):"
+                echo "     apt update && apt full-upgrade -y && do-release-upgrade"
+            else
+                echo "  2. Upgrade 22.04 -> 24.04 and reboot:"
+                echo "     apt update && apt full-upgrade -y && do-release-upgrade"
+            fi
+            echo "  3. After booting Ubuntu 24.04, re-run:  evernode update"
+            echo "================================================================================"
+            echo ""
         fi
     }
 
@@ -765,6 +825,8 @@
         ipv6_subnet="-"
         ipv6_net_interface="-"
 
+        ! $interactive && return 0
+
         echomult "If your host has IPv6 support, Evernode can assign individual outbound IPv6 addresses to each
         contract instance. This will prevent your host's primary IP address from getting blocked by external
         services in case many contracts on your host attempt to contact the same external service."
@@ -1127,6 +1189,7 @@
             alloc_swapKB=$(jq -r ".system.max_swap_kbytes | select( . != null )" "$SASHIMONO_CONFIG")
             alloc_diskKB=$(jq -r ".system.max_storage_kbytes | select( . != null )" "$SASHIMONO_CONFIG")
             alloc_instcount=$(jq -r ".system.max_instance_count | select( . != null )" "$SASHIMONO_CONFIG")
+            allow_net_admin=$(jq -r '(.docker.allow_net_admin // false) | tostring | ascii_downcase' "$SASHIMONO_CONFIG")
 
             # Validating important configurations.
             ([ -z $inetaddr ] || [ -z $init_peer_port ] || [ -z $init_user_port ] || [ -z $init_gp_tcp_port ] || [ -z $init_gp_udp_port ] || [ -z $alloc_cpu ] || [ -z $alloc_ramKB ] || [ -z $alloc_swapKB ] || [ -z $alloc_diskKB ] || [ -z $alloc_instcount ]) && echo "Configuration file format has been altered." && exit 1
@@ -1428,8 +1491,8 @@
             echo "local-$(stat -c %Y "$LOCAL_INSTALLER_DIR/installer.tar.gz")"
             return
         fi
-        latest_version_data=$(curl -s "$latest_version_endpoint")
-        latest_version_timestamp=$(echo "$latest_version_data" | jq -r '.published_at')
+        latest_version_data=$(fetch_latest_release_json)
+        latest_version_timestamp=$(echo "$latest_version_data" | jq -r '.published_at // empty' 2>/dev/null || true)
         echo "$latest_version_timestamp"
     }
 
@@ -1571,7 +1634,8 @@ WantedBy=timers.target" >/etc/systemd/system/$EVERNODE_AUTO_UPDATE_SERVICE.timer
 
         # Filter logs with STAGE prefix and ommit the prefix when echoing.
         # If STAGE log contains -p arg, move the cursor to previous log line and overwrite the log.
-        ! UPGRADE=$upgrade EVERNODE_REGISTRY_ADDRESS=$registry_address \
+        ! UPGRADE=$upgrade INTERACTIVE=$interactive EVERNODE_REGISTRY_ADDRESS=$registry_address \
+            ALLOW_NET_ADMIN="${allow_net_admin:-false}" \
             PROXY_TLS_TYPE="$proxy_tls_type" PROXY_WILDCARD="$proxy_wildcard" PROXY_NPM_URL="$proxy_npm_url" \
             PROXY_IP="$proxy_ip" PROXY_DNS_RESOLVER="$proxy_dns_resolver" \
             ./sashimono-install.sh $inetaddr $init_peer_port $init_user_port $init_gp_tcp_port $init_gp_udp_port $countrycode $alloc_instcount \
@@ -1661,9 +1725,21 @@ WantedBy=timers.target" >/etc/systemd/system/$EVERNODE_AUTO_UPDATE_SERVICE.timer
         [ -z "$latest_installer_script_version" ] && echo "Could not check for updates. Online installer not found." && exit 1
 
         local current_installer_script_version=$(cat $SASHIMONO_DATA/$installer_version_timestamp_file)
-        [ "$latest_installer_script_version" == "$current_installer_script_version" ] && echo "Your $evernode installation is up to date." && exit 0
+        if [ "$latest_installer_script_version" == "$current_installer_script_version" ]; then
+            echo "Your $evernode installation is up to date."
+            show_ubuntu_migration_notice
+            exit 0
+        fi
 
-        echo "New $evernode update available. Setup will re-install $evernode with updated software. Your account and contract instances will be preserved."
+        if [[ "$current_installer_script_version" == local-* ]] && [ -z "${LOCAL_INSTALLER_DIR:-}" ]; then
+            echo "Note: Current installation came from a local build ($current_installer_script_version)."
+            echo "Updating will install online release $latest_version from $release_repo_owner/$release_repo_name."
+        fi
+        if [ -n "${LOCAL_INSTALLER_DIR:-}" ]; then
+            echo "New $evernode update available (local build from $LOCAL_INSTALLER_DIR). Setup will re-install $evernode with updated software. Your account and contract instances will be preserved."
+        else
+            echo "New $evernode update available ($latest_version from $release_repo_owner/$release_repo_name). Setup will re-install $evernode with updated software. Your account and contract instances will be preserved."
+        fi
         $interactive && ! confirm "\nDo you want to install the update?" && exit 1
 
         echo "Starting upgrade..."
@@ -2136,8 +2212,23 @@ WantedBy=timers.target" >/etc/systemd/system/$EVERNODE_AUTO_UPDATE_SERVICE.timer
                 echo -e "Using $ipv6_subnet IPv6 subnet on $ipv6_net_interface for contract instances.\n"
                 update_mb=1
 
+            elif [ "$attribute" == "netadmin" ]; then
+                local desired="${3:-}"
+                local cur_netadmin
+                cur_netadmin=$(jq -r '(.docker.allow_net_admin // false) | tostring | ascii_downcase' "$saconfig" 2>/dev/null || echo "false")
+                if [ -z "$desired" ]; then
+                    echomult "Docker Swarm NET_ADMIN capability for tenant containers is currently: $cur_netadmin (no reboot needed to change).\n  Usage: evernode config instance netadmin <true|false>\n" && exit 0
+                fi
+                if [ "$desired" != "true" ] && [ "$desired" != "false" ]; then
+                    echomult "Invalid value '$desired'.\n  Usage: evernode config instance netadmin <true|false>\n" && exit 1
+                fi
+                local tmp_sa
+                tmp_sa=$(mktemp)
+                jq --argjson val "$desired" '.docker.allow_net_admin = $val' "$saconfig" >"$tmp_sa" && mv "$tmp_sa" "$saconfig" && chmod 644 "$saconfig"
+                echomult "\nUpdated docker.allow_net_admin to $desired in $saconfig (takes effect immediately for new instances; no reboot needed).\n" && exit 0
+
             else
-                echomult "Invalid arguments.\n  Usage: evernode config instance [ipv6]\n" && exit 1
+                echomult "Invalid arguments.\n  Usage: evernode config instance [ipv6|netadmin]\n" && exit 1
             fi
 
         elif [ "$sub_mode" == "extrafee" ]; then
@@ -2404,9 +2495,25 @@ WantedBy=timers.target" >/etc/systemd/system/$EVERNODE_AUTO_UPDATE_SERVICE.timer
         $service_removed && echo "Opted-out from the Evernode reputation for reward distribution."
     }
 
-    # Begin setup execution flow --------------------
+    # Reads a secret either from a file path (plain text or JSON .xrpl.secret) or directly as a secret string.
+    function load_secret_arg() {
+        local val="$1"
+        [ -z "$val" ] && return 0
+        if [ -f "$val" ]; then
+            local parsed
+            parsed=$(jq -r '.xrpl.secret // empty' "$val" 2>/dev/null || true)
+            if [ -n "$parsed" ]; then
+                xrpl_secret="$parsed"
+            else
+                xrpl_secret=$(tr -d '\r\n[:space:]' < "$val")
+            fi
+        else
+            xrpl_secret="$val"
+        fi
+    }
 
-    if [ "$mode" == "install" ]; then
+    function run_install() {
+        [ "$EUID" -ne 0 ] && echo "Please run with root privileges (sudo)." && exit 1
 
         ! confirm "This will install Sashimono, Evernode's contract instance management software,
             and register your system as an $evernode host.
@@ -2488,6 +2595,14 @@ WantedBy=timers.target" >/etc/systemd/system/$EVERNODE_AUTO_UPDATE_SERVICE.timer
         [ ! -f "$SASHIMONO_CONFIG" ] && set_init_gp_ports
         echo -e "Using general purpose TCP port range $init_gp_tcp_port-$((init_gp_tcp_port + gp_tcp_port_count * alloc_instcount)) and general purpose UDP port range $init_gp_udp_port-$((init_gp_udp_port + gp_udp_port_count * alloc_instcount))).\n"
 
+        if [ ! -f "$SASHIMONO_CONFIG" ]; then
+            allow_net_admin="false"
+            if confirm "\nAllow Docker Swarm tenant containers to receive the NET_ADMIN capability? (Default 'n' recommended; can be changed anytime in sa.cfg without reboot)" "n"; then
+                allow_net_admin="true"
+            fi
+        fi
+        echo -e "Docker Swarm NET_ADMIN capability allowed: ${allow_net_admin:-false}.\n"
+
         [ ! -f "$MB_XRPL_CONFIG" ] && set_lease_amount
         echo -e "Lease amount set as $lease_amount EVRs per Moment.\n"
 
@@ -2514,6 +2629,12 @@ WantedBy=timers.target" >/etc/systemd/system/$EVERNODE_AUTO_UPDATE_SERVICE.timer
             \nThe host becomes eligible to send heartbeats after generating offers for minted lease tokens."
 
         installed=true
+    }
+
+    # Begin setup execution flow --------------------
+
+    if [ "$mode" == "install" ]; then
+        run_install
 
     elif [ "$mode" == "uninstall" ]; then
 
@@ -2528,9 +2649,11 @@ WantedBy=timers.target" >/etc/systemd/system/$EVERNODE_AUTO_UPDATE_SERVICE.timer
 
         # Perform Evernode uninstall
         uninstall_evernode 0
+        installed=false
         echo "Uninstallation complete!"
 
     elif [ "$mode" == "transfer" ]; then
+        was_installed=$installed
         # If evernode is not installed download setup helpers and call for transfer.
         if $installed; then
 
@@ -2561,23 +2684,33 @@ WantedBy=timers.target" >/etc/systemd/system/$EVERNODE_AUTO_UPDATE_SERVICE.timer
 
             # Execute oftware uninstallation (Force uninstall on quiet mode).
             $interactive && uninstall_evernode 0 || uninstall_evernode 0 -f
+            installed=false
 
         else
-            if ! $interactive; then
-                xrpl_address=${3}       # XRPL account address.
-                xrpl_secret=$(<"${4}")  # XRPL account secret based on the provided path.
-                transferee_address=${5} # Address of the transferee.
-                rippled_server=${6}     # Rippled server URL
-            fi
-
             check_common_prereq
 
             init_setup_helpers
 
             download_public_config && set_environment_configs
 
+            if ! $interactive; then
+                read_configs
+                [ -n "${3:-}" ] && xrpl_address="${3}" # XRPL account address.
+                load_secret_arg "${4:-}"                # XRPL account secret (file path or raw secret string).
+                [ -n "${5:-}" ] && transferee_address="${5}" # Address of the transferee.
+                [ -n "${6:-}" ] && rippled_server="${6}"     # Rippled server URL.
+                # Default to same-account transfer in quiet mode if transferee is omitted.
+                if [ -z "${transferee_address:-}" ] && [[ "$xrpl_address" =~ ^r[a-zA-Z0-9]{24,34}$ ]]; then
+                    transferee_address="$xrpl_address"
+                fi
+            fi
+
             # Set xahaud server based on the user input.
-            set_rippled_server
+            if $interactive; then
+                set_rippled_server
+            else
+                ! validate_rippled_url "$rippled_server" && exit 1
+            fi
             echo -e "Using Xahaud server '$rippled_server'.\n"
 
             # Set host account based on the user input.
@@ -2602,21 +2735,42 @@ WantedBy=timers.target" >/etc/systemd/system/$EVERNODE_AUTO_UPDATE_SERVICE.timer
 
         echo "Transfer process was successfully initiated. You can now install and register $evernode using the $([ -z $transferee_address ] && echo "same account" || echo "account $transferee_address")."
 
-    elif [ "$mode" == "deregister" ]; then
-        if ! $interactive; then
-            xrpl_address=${3}      # XRPL account address.
-            xrpl_secret=$(<"${4}") # XRPL account secret based on the provided path.
-            rippled_server=${5}    # Rippled server URL
+        # Chain directly into install without re-downloading setup.sh (preserves stdout/stderr logging).
+        # Safety guard: in quiet (-q) mode, only auto-install when Evernode was NOT previously installed
+        # on this host (! $was_installed) so 'evernode transfer -q' on an old host never reinstalls it.
+        if ! $was_installed && ! $interactive; then
+            echo "Auto mode (-q): proceeding directly to Evernode installation..."
+            mode="install"
+            transfer=false
+            installed=false
+            run_install
+        elif $interactive && confirm "\nDo you want to carry out an installation now?" "n"; then
+            mode="install"
+            transfer=false
+            installed=false
+            run_install
         fi
 
+    elif [ "$mode" == "deregister" ]; then
         check_common_prereq
 
         init_setup_helpers
 
         download_public_config && set_environment_configs
 
+        if ! $interactive; then
+            read_configs
+            [ -n "${3:-}" ] && xrpl_address="${3}"   # XRPL account address.
+            load_secret_arg "${4:-}"                  # XRPL account secret (file path or raw secret string).
+            [ -n "${5:-}" ] && rippled_server="${5}"  # Rippled server URL.
+        fi
+
         # Set rippled server based on the user input.
-        set_rippled_server
+        if $interactive; then
+            set_rippled_server
+        else
+            ! validate_rippled_url "$rippled_server" && exit 1
+        fi
         echo -e "Using Rippled server '$rippled_server'.\n"
 
         # Set host account based on the user input.
@@ -2652,6 +2806,7 @@ WantedBy=timers.target" >/etc/systemd/system/$EVERNODE_AUTO_UPDATE_SERVICE.timer
             \n\nNOTE: This update includes following commands for you to configure reputation for reward distribution.
             \n evernode reputationd <opt-in|opt-out> - Opt-in or opt-out for Evernode reputation for reward distribution.
             \n evernode reputationd status - Check the status of Evernode reputation for reward distribution."
+        show_ubuntu_migration_notice
 
     elif [ "$mode" == "log" ]; then
         create_log
@@ -2730,9 +2885,54 @@ WantedBy=timers.target" >/etc/systemd/system/$EVERNODE_AUTO_UPDATE_SERVICE.timer
             \nopt-out - Opt out from the Evernode reputation for reward distribution.
             \nstatus - Check the status of Evernode reputation for reward distribution." && exit 1
         fi
+
+    elif [ "$mode" == "hosthardening" ]; then
+        hardening_script="$SASHIMONO_BIN/host-hardening.sh"
+        if [ "$2" == "status" ]; then
+            [ "$EUID" -ne 0 ] && echo "Please run with root privileges (sudo)." && exit 1
+            [ ! -x "$hardening_script" ] && echo "Host hardening helper not found at $hardening_script. Run 'evernode update' to install it." && exit 1
+            "$hardening_script" status || exit 1
+        elif [ "$2" == "apply" ]; then
+            [ "$EUID" -ne 0 ] && echo "Please run with root privileges (sudo)." && exit 1
+            [ ! -x "$hardening_script" ] && echo "Host hardening helper not found at $hardening_script. Run 'evernode update' to install it." && exit 1
+            if [ -n "$3" ] && [ "$3" != "--close-sessions" ] && [ "$3" != "-f" ]; then
+                echo "Invalid option '$3'. Usage: evernode hosthardening apply [--close-sessions]" && exit 1
+            fi
+            "$hardening_script" apply "$3" || exit 1
+        elif [ "$2" == "close-sessions" ]; then
+            [ "$EUID" -ne 0 ] && echo "Please run with root privileges (sudo)." && exit 1
+            [ ! -x "$hardening_script" ] && echo "Host hardening helper not found at $hardening_script. Run 'evernode update' to install it." && exit 1
+            "$hardening_script" close-sessions || exit 1
+        elif [ "$2" == "remove" ]; then
+            [ "$EUID" -ne 0 ] && echo "Please run with root privileges (sudo)." && exit 1
+            [ ! -x "$hardening_script" ] && echo "Host hardening helper not found at $hardening_script. Run 'evernode update' to install it." && exit 1
+            ! confirm "Are you sure you want to remove Sashimono host hardening (AppArmor profiles & sysctl)?" "n" && exit 1
+            "$hardening_script" remove || exit 1
+        else
+            echomult "Host hardening management tool
+            \nManages kernel-level AppArmor confinement (evernode_api + SSH/TTY guard) and Yama ptrace lock.
+            \nSupported commands:
+            \nstatus - View host hardening status, AppArmor profiles, SHA-256 hashes, and open unconfined sessions.
+            \napply [--close-sessions] - Apply AppArmor profiles, Yama ptrace lock, and API file permissions.
+            \nclose-sessions - Force-close all open unconfined SSH and TTY console sessions.
+            \nremove - Unload and remove Sashimono AppArmor profiles and hardening sysctl config."
+            [ "$2" == "help" ] && exit 0
+            exit 1
+        fi
     fi
 
-    $installed && check_installer_pending_finish
+    if [ "$mode" == "install" ] && $installed; then
+        if ! $interactive; then
+            echo "Evernode install complete, will reboot in 20 seconds, ctrl + c to prevent reboot"
+            sleep 20
+            reboot
+        else
+            echo "Evernode installation complete."
+            check_installer_pending_finish
+        fi
+    elif [ "$mode" == "update" ] && $installed; then
+        check_installer_pending_finish
+    fi
 
     exit 0
 

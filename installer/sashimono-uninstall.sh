@@ -267,7 +267,11 @@ if [ "$UPGRADE" == "0" ]; then
     # The folder is removed only if nothing else is in it.
     rm -f /root/.acme.sh/dns_evernode.sh
     rmdir --ignore-fail-on-non-empty /root/.acme.sh 2>/dev/null
-    rm -f /root/domain_ssl_update.log
+    rm -f /root/domain_ssl_update.log "$SASHIMONO_DATA/domain_ssl_update.sh"
+
+    if [ -x "$SASHIMONO_BIN/host-hardening.sh" ]; then
+        "$SASHIMONO_BIN/host-hardening.sh" remove || true
+    fi
 fi
 
 echo "Removing Sashimono cgroup creation service..."

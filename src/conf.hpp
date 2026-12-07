@@ -86,7 +86,7 @@ namespace conf
 
     constexpr uint32_t DEFAULT_DOCKER_PULL_TIMEOUT_SECS = 480;   // 8 minutes
     constexpr uint32_t DEFAULT_DOCKER_CREATE_TIMEOUT_SECS = 480; // 8 minutes
-    constexpr uint32_t DEFAULT_ACQUIRE_LEASE_TIMEOUT_SECS = 480; // 8 minutes
+    constexpr uint32_t DEFAULT_ACQUIRE_LEASE_TIMEOUT_SECS = 0;   // 0 = auto (use individual step timeouts; set 10..3600 for a hard total cap)
     constexpr uint32_t DEFAULT_ACQUIRE_WAIT_TIMEOUT_SECS = 240;  // 4 minutes
     constexpr uint32_t MIN_TIMEOUT_SECS = 10;
     constexpr uint32_t MAX_TIMEOUT_SECS = 3600;
@@ -96,13 +96,14 @@ namespace conf
         std::string image_prefix;     // Docker image prefixes allowed to be used for contracts.
         uint16_t registry_port = 0;   // 0 means bypass private docker registry.
         std::string registry_address; // This is dynamically constructed at load time.
+        bool allow_net_admin = false; // Host opt-in to grant NET_ADMIN capability to Docker Swarm containers (default off).
     };
 
     struct timeout_config
     {
         uint32_t docker_pull_secs = DEFAULT_DOCKER_PULL_TIMEOUT_SECS;     // Timeout for docker/crane image pull & load in user-install.sh.
         uint32_t docker_create_secs = DEFAULT_DOCKER_CREATE_TIMEOUT_SECS; // Timeout for docker create / docker service create in sagent.
-        uint32_t acquire_lease_secs = DEFAULT_ACQUIRE_LEASE_TIMEOUT_SECS; // Timeout for full lease acquire in mb-xrpl.
+        uint32_t acquire_lease_secs = DEFAULT_ACQUIRE_LEASE_TIMEOUT_SECS; // Hard total acquire timeout in mb-xrpl (0 = auto / step-driven).
         uint32_t acquire_wait_secs = DEFAULT_ACQUIRE_WAIT_TIMEOUT_SECS;   // Timeout for queued acquire waiting on sashi CLI in mb-xrpl.
     };
 
@@ -114,7 +115,6 @@ namespace conf
         docker_config docker;
         timeout_config timeouts;
         log_config log;
-        bool timeouts_section_complete = false; // Tracks whether sa.cfg already contains all timeout fields on disk.
     };
 
     struct sa_context
@@ -132,6 +132,8 @@ namespace conf
         std::string config_file; // Full path to the config file.
         std::string log_dir;     // Log directory full path.
         std::string data_dir;    // Data directory full path.
+        bool timeouts_section_complete = false;      // Runtime flag: whether sa.cfg already contains all timeout fields on disk.
+        bool docker_allow_net_admin_present = false; // Runtime flag: whether sa.cfg already contains docker.allow_net_admin on disk.
     };
 
     // Global context struct exposed to the application.

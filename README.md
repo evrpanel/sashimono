@@ -35,6 +35,11 @@ In both cases the `sashimono-cgcreate` service re-applies the limits at system s
 
 The rules are applied by `user-install.sh` when an instance is created, and the `sashimono-firewall` service re-applies them for all instances at system startup (and whenever `nftables.service` is restarted or reloaded). Nothing is written to `/etc/nftables.conf`.
 
+### Host security hardening & image-tag settings
+
+- **Host hardening (`host-hardening.sh`)** — Applies AppArmor confinement for `evernode_api` (`sashimono-evernode-api`) and SSH/console logins (`sashimono-ssh-guard` on `sshd` and `/bin/login`), locks `kernel.yama.ptrace_scope=3`, restricts API file permissions, and integrates with RSA-PSS signed Integrity Checks and optional Confidential Compute (AMD SEV-SNP / Intel TDX) attestation. See [`docs/host-hardening.md`](docs/host-hardening.md).
+- **Image-tag settings (`--switch--value`)** — Full syntax reference for per-instance port mapping, domains/SSL, Swarm security levels (`--seclevel--`), secrets (`--sec--`), access/extension delegation (`--access--`, `--extend--`), and reserved environment variables. See [`docs/image-tag-settings.md`](docs/image-tag-settings.md).
+
 ## Build Sashimono Agent
 
 1. Run `git submodule update --init --recursive` to clone the bootstrap contract for first time.

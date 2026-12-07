@@ -2,6 +2,8 @@
 #include "crypto.hpp"
 #include "util/util.hpp"
 #include "sqlite.hpp"
+#include <cctype>
+#include <cstdio>
 
 namespace hp
 {
@@ -35,14 +37,6 @@ namespace hp
     constexpr const char *USERS_META_DIR = "/etc/sashimono/users/";
     constexpr const char *CONTAINER_SETTINGS_FILE = "/container.cfg";
     constexpr const char *ENV_VARS_FILE = "/env.vars";
-    constexpr const char *DOCKER_START = "DOCKER_HOST=unix:///run/user/$(id -u %s)/docker.sock %s/dockerbin/docker start %s";
-    constexpr const char *DOCKER_STOP = "DOCKER_HOST=unix:///run/user/$(id -u %s)/docker.sock %s/dockerbin/docker stop %s";
-    constexpr const char *DOCKER_REMOVE = "DOCKER_HOST=unix:///run/user/$(id -u %s)/docker.sock %s/dockerbin/docker rm -f %s";
-    constexpr const char *DOCKER_STATUS = "DOCKER_HOST=unix:///run/user/$(id -u %s)/docker.sock %s/dockerbin/docker inspect --format='{{json .State.Status}}' %s";
-    constexpr const char *COPY_DIR = "cp -r %s %s";
-    constexpr const char *MOVE_DIR = "mv %s %s";
-    constexpr const char *CHOWN_DIR = "chown -R %s:%s %s";
-    constexpr const char *CHMOD_DIR = "chmod -R %s %s";
 
     // Error codes used in create and initiate instance.
     constexpr const char *DB_READ_ERROR = "db_read_error";
@@ -242,44 +236,11 @@ namespace hp
     }
 
     /**
-     * Validates that a username strictly matches Sashimono's generated user format (^sashi[0-9]+$).
-     */
-    static bool is_valid_sashi_username(std::string_view username)
-    {
-        if (username.size() < 6 || username.size() > 32 || username.substr(0, 5) != "sashi")
-            return false;
-        for (size_t i = 5; i < username.size(); i++)
-        {
-            if (username[i] < '0' || username[i] > '9')
-                return false;
-        }
-        return true;
-    }
-
-    /**
-     * Validates that a stripped Docker image reference contains only safe reference characters
-     * and cannot be parsed as a CLI option or shell metacharacter sequence.
-     */
-    static bool is_valid_docker_image_ref(std::string_view ref)
-    {
-        if (ref.empty() || ref.size() > 512 || ref.front() == '-' || ref.front() == ':')
-            return false;
-        for (const char c : ref)
-        {
-            const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-                            c == '.' || c == '_' || c == '-' || c == '/' || c == ':' || c == '@';
-            if (!ok)
-                return false;
-        }
-        return true;
-    }
-
-    /**
      * Removes the tenant's custom settings from a docker image name.
      * Tenants can add settings to the image tag or tagless image name, each starting with "--", for example
-     * "evernode/sashimono:hp.latest--peer--1234--env1--KEY-value" or "nginx--gptcp1--80".
-     * user-install.sh reads them from the full name, while docker receives the clean image reference
-     * without custom settings (avoiding Docker's 128-character tag length limit).
+     * "evernode/sashimono:hp.latest--peer--1234--env--KEY-value" or "nginx--gptcp1--80".
+     * user-install.sh reads them from the full name and records the unified parsed fields in container.cfg,
+     * while docker receives the clean image reference without custom settings.
      * @param image Docker image name as given by the tenant.
      * @param docker_image Image name without the settings.
      * @return 0 on success. -1 if the result is not a usable image name.
@@ -316,7 +277,7 @@ namespace hp
             }
         }
 
-        if (!is_valid_docker_image_ref(docker_image))
+        if (!util::is_valid_docker_image_ref(docker_image))
             return -1;
 
         return 0;
@@ -398,25 +359,6 @@ namespace hp
     }
 
     /**
-     * POSIX single-quotes a shell argument safely.
-     */
-    static std::string shell_quote_arg(std::string_view s)
-    {
-        std::string q;
-        q.reserve(s.size() + 2);
-        q.push_back('\'');
-        for (const char c : s)
-        {
-            if (c == '\'')
-                q.append("'\\''");
-            else
-                q.push_back(c);
-        }
-        q.push_back('\'');
-        return q;
-    }
-
-    /**
      * Maps user-install.sh INST_ERR reason codes to clear, JSON-safe tenant error strings.
      */
     static std::string map_install_error_code(std::string_view raw_code)
@@ -432,10 +374,14 @@ namespace hp
             return "image_blocklisted";
         if (raw_code == "IMAGE_PULL_BLOCKED")
             return "image_pull_blocked";
+        if (raw_code == "INVALID_ENV_SETTING")
+            return "invalid_env_setting";
         if (raw_code == "INVALID_IMAGE_SETTINGS" || raw_code == "BAD_IMAGE")
             return "invalid_image_settings";
         if (raw_code == "REP_SLOT_RESERVED")
             return "reputation_slot_reserved";
+        if (raw_code == "NO_AUTHZ_PLUGIN")
+            return "missing_authz_plugin";
         if (raw_code == "NO_ACME")
             return "custom_domain_unsupported";
         if (raw_code == "QUOTA_OFF")
@@ -468,121 +414,130 @@ namespace hp
     }
 
     /**
-     * Returns true if the instance's root-owned container.cfg specifies "mode": "swarm".
-     * Returns false silently for legacy instances that predate /etc/sashimono/users/<user>/container.cfg.
+     * Builds a rootless docker CLI command for the given sashi user with optional extra env vars and timeout.
      */
-    static bool is_swarm_instance(std::string_view username)
+    static std::string build_docker_cmd(std::string_view username, std::string_view subcmd, std::string_view extra_env = "", uint32_t timeout_secs = 0)
     {
-        if (!is_valid_sashi_username(username))
+        std::string cmd;
+        cmd.reserve(128 + extra_env.size() + username.size() + conf::ctx.exe_dir.size() + subcmd.size());
+        if (!extra_env.empty())
+        {
+            cmd += extra_env;
+            cmd += ' ';
+        }
+        cmd += "DOCKER_HOST=unix:///run/user/$(id -u ";
+        cmd += username;
+        cmd += ")/docker.sock ";
+        if (timeout_secs > 0)
+        {
+            cmd += "timeout --foreground -v -s SIGINT ";
+            cmd += std::to_string(timeout_secs);
+            cmd += "s ";
+        }
+        cmd += conf::ctx.exe_dir;
+        cmd += "/dockerbin/docker ";
+        cmd += subcmd;
+        return cmd;
+    }
+
+    /**
+     * Resolves the first Swarm service ID on an isolated user's rootless Docker daemon (for pre-upgrade
+     * Swarm instances whose service name may differ from container_name or that predate container.cfg).
+     */
+    static std::string resolve_live_swarm_service(std::string_view username)
+    {
+        if (!util::is_valid_sashi_username(username))
+            return "";
+        const std::string cmd = build_docker_cmd(username, "service ls -q 2>/dev/null");
+        FILE *fp = popen(cmd.c_str(), "r");
+        if (!fp)
+            return "";
+        char buf[128] = {0};
+        std::string sid;
+        if (fgets(buf, sizeof(buf), fp) != nullptr)
+        {
+            sid = buf;
+            while (!sid.empty() && (sid.back() == '\n' || sid.back() == '\r' || sid.back() == ' '))
+                sid.pop_back();
+        }
+        pclose(fp);
+        if (sid.size() < 12 || sid.size() > 64)
+            return "";
+        for (const char c : sid)
+        {
+            if (!std::isalnum(static_cast<unsigned char>(c)))
+                return "";
+        }
+        return sid;
+    }
+
+    /**
+     * Returns true if the instance's root-owned container.cfg specifies "mode": "swarm".
+     * Falls back to checking live Swarm services on legacy pre-upgrade instances that lack container.cfg.
+     */
+    static bool is_swarm_instance(std::string_view username, std::string *resolved_svc_out = nullptr)
+    {
+        if (!util::is_valid_sashi_username(username))
             return false;
         const std::string settings_path = std::string(USERS_META_DIR) + std::string(username) + CONTAINER_SETTINGS_FILE;
         const int fd = open(settings_path.data(), O_RDONLY);
-        if (fd == -1)
-            return false;
-        jsoncons::ojson d;
-        const int res = util::read_json_file(fd, d);
-        close(fd);
-        if (res == -1)
-            return false;
-        try
+        if (fd != -1)
         {
-            return d.contains("mode") && d["mode"].is<std::string>() && d["mode"].as<std::string>() == "swarm";
+            jsoncons::ojson d;
+            const int res = util::read_json_file(fd, d);
+            close(fd);
+            if (res != -1)
+            {
+                try
+                {
+                    if (d.contains("mode") && d["mode"].is<std::string>())
+                        return d["mode"].as<std::string>() == "swarm";
+                }
+                catch (const std::exception &)
+                {
+                }
+            }
         }
-        catch (const std::exception &)
+        // Pre-upgrade legacy instance without container.cfg: check if a live Swarm service is running.
+        const std::string live_svc = resolve_live_swarm_service(username);
+        if (!live_svc.empty())
         {
-            return false;
+            if (resolved_svc_out)
+                *resolved_svc_out = live_svc;
+            return true;
         }
+        return false;
     }
 
     /**
-     * Validates a safe Linux capability name (e.g. NET_ADMIN).
+     * Reads and validates an optional string array field from container.cfg, logging on every error path.
      */
-    static bool is_valid_cap_name(std::string_view cap)
+    static int read_string_array(const jsoncons::ojson &d, const char *field, std::vector<std::string> &out,
+                                 const std::function<bool(std::string_view)> &validator, std::string_view settings_file_path)
     {
-        if (cap.empty() || cap.size() > 32)
-            return false;
-        for (const char c : cap)
+        if (!d.contains(field) || d[field].is_null())
+            return 0;
+        if (!d[field].is_array())
         {
-            if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'))
-                return false;
+            LOG_ERROR << "Invalid " << field << " array in container settings file " << settings_file_path;
+            return -1;
         }
-        return true;
-    }
-
-    /**
-     * Validates a host:ip mapping entry for --host / --add-host.
-     */
-    static bool is_valid_host_mapping(std::string_view mapping)
-    {
-        const size_t colon = mapping.find(':');
-        if (colon == std::string_view::npos || colon == 0 || colon + 1 >= mapping.size() || mapping.size() > 256)
-            return false;
-        const std::string_view host = mapping.substr(0, colon);
-        const std::string_view ip = mapping.substr(colon + 1);
-        for (const char c : host)
+        for (const auto &item : d[field].array_range())
         {
-            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_'))
-                return false;
+            if (!item.is<std::string>())
+            {
+                LOG_ERROR << "Non-string " << field << " entry in container settings file " << settings_file_path;
+                return -1;
+            }
+            const std::string val = item.as<std::string>();
+            if (validator && !validator(val))
+            {
+                LOG_ERROR << "Invalid " << field << " entry in " << settings_file_path;
+                return -1;
+            }
+            out.push_back(val);
         }
-        for (const char c : ip)
-        {
-            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') || c == '.' || c == ':'))
-                return false;
-        }
-        return true;
-    }
-
-    /**
-     * Validates a safe Docker secret name.
-     */
-    static bool is_valid_secret_name(std::string_view s)
-    {
-        if (s.empty() || s.size() > 64 || s.front() == '-')
-            return false;
-        for (const char c : s)
-        {
-            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'))
-                return false;
-        }
-        return true;
-    }
-
-    /**
-     * Validates a safe /dev/... device path.
-     */
-    static bool is_valid_device_path(std::string_view dev)
-    {
-        if (dev.size() <= 5 || dev.size() > 72 || dev.substr(0, 5) != "/dev/" || dev.find("..") != std::string_view::npos)
-            return false;
-        for (size_t i = 5; i < dev.size(); i++)
-        {
-            const char c = dev[i];
-            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' || c == '/'))
-                return false;
-        }
-        return true;
-    }
-
-    /**
-     * Validates a named Docker volume mount spec "source:/target" (no path traversal, cannot shadow /contract).
-     */
-    static bool is_valid_volume_spec(std::string_view spec, std::string &src, std::string &dst)
-    {
-        const size_t colon = spec.find(':');
-        if (colon == std::string_view::npos || colon == 0 || colon + 1 >= spec.size() || spec.size() > 140)
-            return false;
-        const std::string_view s = spec.substr(0, colon);
-        const std::string_view d = spec.substr(colon + 1);
-        if (!is_valid_secret_name(s) || d.size() < 2 || d.front() != '/' || d.find("..") != std::string_view::npos || d == "/contract")
-            return false;
-        for (const char c : d)
-        {
-            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' || c == '/'))
-                return false;
-        }
-        src = std::string(s);
-        dst = std::string(d);
-        return true;
+        return 0;
     }
 
     /**
@@ -597,7 +552,7 @@ namespace hp
      */
     int create_container(std::string_view username, std::string_view docker_image, std::string_view full_image_name, std::string_view container_name, std::string_view contract_dir, const ports &assigned_ports, instance_info &info)
     {
-        if (!is_valid_sashi_username(username))
+        if (!util::is_valid_sashi_username(username))
         {
             LOG_ERROR << "Invalid instance username: " << username;
             return -1;
@@ -608,142 +563,93 @@ namespace hp
             return -1;
 
         const std::string_view effective_image = settings.image.empty() ? docker_image : std::string_view(settings.image);
-        if (!is_valid_docker_image_ref(effective_image))
+        if (!util::is_valid_docker_image_ref(effective_image))
         {
             LOG_ERROR << "Invalid effective docker image: " << effective_image;
             return -1;
         }
 
-        const std::string user_port = std::to_string(assigned_ports.user_port);
-        const std::string peer_port = std::to_string(assigned_ports.peer_port);
-        const std::string gp_tcp_port_1 = std::to_string(assigned_ports.gp_tcp_port_start);
-        const std::string gp_tcp_port_2 = std::to_string(assigned_ports.gp_tcp_port_start + 1);
-        const std::string gp_udp_port_1 = std::to_string(assigned_ports.gp_udp_port_start);
-        const std::string gp_udp_port_2 = std::to_string(assigned_ports.gp_udp_port_start + 1);
-        const std::string internal_user_port = std::to_string(settings.user_port);
-        const std::string internal_peer_port = std::to_string(settings.peer_port);
-        const std::string internal_gp_tcp_port_1 = std::to_string(settings.gp_tcp_port_1);
-        const std::string internal_gp_tcp_port_2 = std::to_string(settings.gp_tcp_port_2);
-        const std::string internal_gp_udp_port_1 = std::to_string(settings.gp_udp_port_1);
-        const std::string internal_gp_udp_port_2 = std::to_string(settings.gp_udp_port_2);
+        const bool is_swarm = (settings.mode == "swarm");
         const std::string meta_dir = std::string(USERS_META_DIR) + std::string(username);
         const std::string env_vars_file = meta_dir + ENV_VARS_FILE;
         const std::string docker_cfg_dir = meta_dir + "/docker";
         const uint32_t create_timeout_secs = conf::cfg.timeouts.docker_create_secs > 0
                                                  ? conf::cfg.timeouts.docker_create_secs
                                                  : conf::DEFAULT_DOCKER_CREATE_TIMEOUT_SECS;
-        const std::string timeout = std::to_string(create_timeout_secs);
 
-        std::string command;
-        command.reserve(1024 + effective_image.length() + contract_dir.length() + env_vars_file.length());
+        const std::vector<std::tuple<uint16_t, uint16_t, const char *>> port_mappings = {
+            {assigned_ports.user_port, settings.user_port, "tcp"},
+            {assigned_ports.peer_port, settings.peer_port, "tcp"},
+            {assigned_ports.peer_port, settings.peer_port, "udp"},
+            {assigned_ports.gp_tcp_port_start, settings.gp_tcp_port_1, "tcp"},
+            {static_cast<uint16_t>(assigned_ports.gp_tcp_port_start + 1), settings.gp_tcp_port_2, "tcp"},
+            {assigned_ports.gp_udp_port_start, settings.gp_udp_port_1, "udp"},
+            {static_cast<uint16_t>(assigned_ports.gp_udp_port_start + 1), settings.gp_udp_port_2, "udp"}};
 
-        if (settings.mode == "swarm")
+        std::string subcmd;
+        subcmd.reserve(1024 + effective_image.length() + contract_dir.length() + env_vars_file.length());
+
+        if (is_swarm)
         {
             const std::string svc_name = swarm_service_name(container_name);
-            command += "DOCKER_CONFIG=";
-            command += shell_quote_arg(docker_cfg_dir);
-            command += " DOCKER_HOST=unix:///run/user/$(id -u ";
-            command += username;
-            command += ")/docker.sock timeout --foreground -v -s SIGINT ";
-            command += timeout;
-            command += "s ";
-            command += conf::ctx.exe_dir;
-            command += "/dockerbin/docker service create --detach=true --no-resolve-image --replicas 0 --stop-signal=SIGINT --log-driver local";
-            command += " --log-opt max-size=5m --log-opt max-file=2 --with-registry-auth --restart-condition any --name=";
-            command += shell_quote_arg(svc_name);
-            command += " --publish mode=host,target=" + internal_user_port + ",published=" + user_port + ",protocol=tcp";
-            command += " --publish mode=host,target=" + internal_peer_port + ",published=" + peer_port + ",protocol=tcp";
-            command += " --publish mode=host,target=" + internal_peer_port + ",published=" + peer_port + ",protocol=udp";
-            command += " --publish mode=host,target=" + internal_gp_tcp_port_1 + ",published=" + gp_tcp_port_1 + ",protocol=tcp";
-            command += " --publish mode=host,target=" + internal_gp_tcp_port_2 + ",published=" + gp_tcp_port_2 + ",protocol=tcp";
-            command += " --publish mode=host,target=" + internal_gp_udp_port_1 + ",published=" + gp_udp_port_1 + ",protocol=udp";
-            command += " --publish mode=host,target=" + internal_gp_udp_port_2 + ",published=" + gp_udp_port_2 + ",protocol=udp";
-
-            for (const auto &cap : settings.cap_add)
-                command += " --cap-add=" + cap;
+            subcmd += "service create --detach=true --no-resolve-image --replicas 0 --stop-signal=SIGINT --log-driver local";
+            subcmd += " --log-opt max-size=5m --log-opt max-file=2 --with-registry-auth --restart-condition any --name=";
+            subcmd += util::shell_quote(svc_name);
+            for (const auto &[pub, tgt, proto] : port_mappings)
+                subcmd += " --publish mode=host,target=" + std::to_string(tgt) + ",published=" + std::to_string(pub) + ",protocol=" + proto;
             for (const auto &host : settings.extra_hosts)
-                command += " --host " + shell_quote_arg(host);
+                subcmd += " --host " + util::shell_quote(host);
             for (const auto &sec : settings.secrets)
-                command += " --secret " + shell_quote_arg(sec);
-            if (settings.read_only)
-                command += " --read-only";
-
-            command += " --mount " + shell_quote_arg("type=bind,source=" + std::string(contract_dir) + ",target=/contract");
-            for (const auto &vol : settings.volumes)
-            {
-                std::string vsrc, vdst;
-                if (is_valid_volume_spec(vol, vsrc, vdst))
-                    command += " --mount " + shell_quote_arg("type=volume,source=" + vsrc + ",target=" + vdst);
-            }
-            command += " --env-file " + shell_quote_arg(env_vars_file);
-            if (!settings.entrypoint.empty())
-                command += " --entrypoint " + shell_quote_arg(settings.entrypoint);
-            command += " " + std::string(effective_image);
-            if (!settings.command.empty())
-            {
-                for (const auto &arg : settings.command)
-                    command += " " + shell_quote_arg(arg);
-            }
-            else if (settings.run_contract)
-            {
-                command += DOCKER_RUN_CONTRACT;
-            }
-
+                subcmd += " --secret " + util::shell_quote(sec);
             LOG_INFO << "Creating the docker swarm service. name: " << svc_name << ", image: " << effective_image;
         }
         else
         {
-            command += "DOCKER_HOST=unix:///run/user/$(id -u ";
-            command += username;
-            command += ")/docker.sock timeout --foreground -v -s SIGINT ";
-            command += timeout;
-            command += "s ";
-            command += conf::ctx.exe_dir;
-            command += "/dockerbin/docker create -t -i --stop-signal=SIGINT --log-driver local";
-            command += " --log-opt max-size=5m --log-opt max-file=2 --name=";
-            command += shell_quote_arg(container_name);
-            command += " -p " + user_port + ":" + internal_user_port;
-            command += " -p " + peer_port + ":" + internal_peer_port;
-            command += " -p " + peer_port + ":" + internal_peer_port + "/udp";
-            command += " -p " + gp_tcp_port_1 + ":" + internal_gp_tcp_port_1;
-            command += " -p " + gp_tcp_port_2 + ":" + internal_gp_tcp_port_2;
-            command += " -p " + gp_udp_port_1 + ":" + internal_gp_udp_port_1 + "/udp";
-            command += " -p " + gp_udp_port_2 + ":" + internal_gp_udp_port_2 + "/udp";
-            command += " --restart unless-stopped";
-
-            for (const auto &cap : settings.cap_add)
-                command += " --cap-add=" + cap;
+            subcmd += "create -t -i --stop-signal=SIGINT --log-driver local";
+            subcmd += " --log-opt max-size=5m --log-opt max-file=2 --name=";
+            subcmd += util::shell_quote(container_name);
+            for (const auto &[pub, tgt, proto] : port_mappings)
+            {
+                subcmd += " -p " + std::to_string(pub) + ":" + std::to_string(tgt);
+                if (std::string_view(proto) == "udp")
+                    subcmd += "/udp";
+            }
+            subcmd += " --restart unless-stopped";
             for (const auto &host : settings.extra_hosts)
-                command += " --add-host=" + shell_quote_arg(host);
+                subcmd += " --add-host=" + util::shell_quote(host);
             for (const auto &dev : settings.devices)
-                command += " --device=" + shell_quote_arg(dev);
-            if (settings.read_only)
-                command += " --read-only";
-
-            command += " --mount " + shell_quote_arg("type=bind,source=" + std::string(contract_dir) + ",target=/contract");
-            for (const auto &vol : settings.volumes)
-            {
-                std::string vsrc, vdst;
-                if (is_valid_volume_spec(vol, vsrc, vdst))
-                    command += " --mount " + shell_quote_arg("type=volume,source=" + vsrc + ",target=" + vdst);
-            }
-            command += " --env-file " + shell_quote_arg(env_vars_file);
-            if (!settings.entrypoint.empty())
-                command += " --entrypoint " + shell_quote_arg(settings.entrypoint);
-            command += " " + std::string(effective_image);
-            if (!settings.command.empty())
-            {
-                for (const auto &arg : settings.command)
-                    command += " " + shell_quote_arg(arg);
-            }
-            else if (settings.run_contract)
-            {
-                command += DOCKER_RUN_CONTRACT;
-            }
-
+                subcmd += " --device=" + util::shell_quote(dev);
             LOG_INFO << "Creating the docker container. name: " << container_name << ", image: " << effective_image;
         }
 
+        // Shared flags identical across Swarm service and standalone container creation.
+        for (const auto &cap : settings.cap_add)
+            subcmd += " --cap-add=" + cap;
+        if (settings.read_only)
+            subcmd += " --read-only";
+        subcmd += " --mount " + util::shell_quote("type=bind,source=" + std::string(contract_dir) + ",target=/contract");
+        for (const auto &vol : settings.volumes)
+        {
+            std::string vsrc, vdst;
+            if (util::is_valid_volume_spec(vol, vsrc, vdst))
+                subcmd += " --mount " + util::shell_quote("type=volume,source=" + vsrc + ",target=" + vdst);
+        }
+        subcmd += " --env-file " + util::shell_quote(env_vars_file);
+        if (!settings.entrypoint.empty())
+            subcmd += " --entrypoint " + util::shell_quote(settings.entrypoint);
+        subcmd += " " + std::string(effective_image);
+        if (!settings.command.empty())
+        {
+            for (const auto &arg : settings.command)
+                subcmd += " " + util::shell_quote(arg);
+        }
+        else if (settings.run_contract)
+        {
+            subcmd += DOCKER_RUN_CONTRACT;
+        }
+
+        const std::string extra_env = is_swarm ? ("DOCKER_CONFIG=" + util::shell_quote(docker_cfg_dir)) : "";
+        const std::string command = build_docker_cmd(username, subcmd, extra_env, create_timeout_secs);
         if (system(command.c_str()) != 0)
         {
             LOG_ERROR << "Error when creating instance (" << settings.mode << "). name: " << container_name;
@@ -766,7 +672,7 @@ namespace hp
      */
     int read_container_settings(std::string_view username, container_settings &settings)
     {
-        if (!is_valid_sashi_username(username))
+        if (!util::is_valid_sashi_username(username))
         {
             LOG_ERROR << "Invalid instance username: " << username;
             return -1;
@@ -837,121 +743,42 @@ namespace hp
                 settings.read_only = d["read_only"].as<bool>();
             }
 
-            // Optional image override (e.g. repo.local/... after /dev/console filtering or clean repo:tag).
-            if (d.contains("image") && !d["image"].is_null())
+            // Optional image fields written by user-install.sh (effective boot image, stripped source image, version, switches).
+            for (const auto &[field, target, validate_ref] : std::vector<std::tuple<const char *, std::string *, bool>>{
+                     {"image", &settings.image, true},
+                     {"source_image", &settings.source_image, true},
+                     {"image_version", &settings.image_version, false},
+                     {"image_switches", &settings.image_switches, false},
+                     {"entrypoint", &settings.entrypoint, false}})
             {
-                if (!d["image"].is<std::string>())
+                if (d.contains(field) && !d[field].is_null())
                 {
-                    LOG_ERROR << "Invalid image in container settings file " << settings_file_path;
-                    return -1;
-                }
-                settings.image = d["image"].as<std::string>();
-                if (!settings.image.empty() && !is_valid_docker_image_ref(settings.image))
-                {
-                    LOG_ERROR << "Unsafe image reference in container settings file " << settings_file_path;
-                    return -1;
-                }
-            }
-
-            if (d.contains("entrypoint") && !d["entrypoint"].is_null())
-            {
-                if (!d["entrypoint"].is<std::string>())
-                {
-                    LOG_ERROR << "Invalid entrypoint in container settings file " << settings_file_path;
-                    return -1;
-                }
-                settings.entrypoint = d["entrypoint"].as<std::string>();
-            }
-
-            if (d.contains("command") && !d["command"].is_null())
-            {
-                if (!d["command"].is_array())
-                {
-                    LOG_ERROR << "Invalid command array in container settings file " << settings_file_path;
-                    return -1;
-                }
-                for (const auto &item : d["command"].array_range())
-                {
-                    if (!item.is<std::string>())
-                        return -1;
-                    settings.command.push_back(item.as<std::string>());
-                }
-            }
-
-            if (d.contains("cap_add") && !d["cap_add"].is_null())
-            {
-                if (!d["cap_add"].is_array())
-                    return -1;
-                for (const auto &item : d["cap_add"].array_range())
-                {
-                    if (!item.is<std::string>() || !is_valid_cap_name(item.as<std::string>()))
+                    if (!d[field].is<std::string>())
                     {
-                        LOG_ERROR << "Invalid cap_add entry in " << settings_file_path;
+                        LOG_ERROR << "Invalid " << field << " in container settings file " << settings_file_path;
                         return -1;
                     }
-                    settings.cap_add.push_back(item.as<std::string>());
+                    *target = d[field].as<std::string>();
+                    if (validate_ref && !target->empty() && !util::is_valid_docker_image_ref(*target))
+                    {
+                        LOG_ERROR << "Unsafe " << field << " reference in container settings file " << settings_file_path;
+                        return -1;
+                    }
                 }
             }
 
-            if (d.contains("extra_hosts") && !d["extra_hosts"].is_null())
+            auto volume_validator = [](std::string_view spec) {
+                std::string vsrc, vdst;
+                return util::is_valid_volume_spec(spec, vsrc, vdst);
+            };
+            if (read_string_array(d, "command", settings.command, nullptr, settings_file_path) == -1 ||
+                read_string_array(d, "cap_add", settings.cap_add, util::is_valid_cap_name, settings_file_path) == -1 ||
+                read_string_array(d, "extra_hosts", settings.extra_hosts, util::is_valid_host_mapping, settings_file_path) == -1 ||
+                read_string_array(d, "devices", settings.devices, util::is_valid_device_path, settings_file_path) == -1 ||
+                read_string_array(d, "secrets", settings.secrets, util::is_valid_secret_name, settings_file_path) == -1 ||
+                read_string_array(d, "volumes", settings.volumes, volume_validator, settings_file_path) == -1)
             {
-                if (!d["extra_hosts"].is_array())
-                    return -1;
-                for (const auto &item : d["extra_hosts"].array_range())
-                {
-                    if (!item.is<std::string>() || !is_valid_host_mapping(item.as<std::string>()))
-                    {
-                        LOG_ERROR << "Invalid extra_hosts entry in " << settings_file_path;
-                        return -1;
-                    }
-                    settings.extra_hosts.push_back(item.as<std::string>());
-                }
-            }
-
-            if (d.contains("devices") && !d["devices"].is_null())
-            {
-                if (!d["devices"].is_array())
-                    return -1;
-                for (const auto &item : d["devices"].array_range())
-                {
-                    if (!item.is<std::string>() || !is_valid_device_path(item.as<std::string>()))
-                    {
-                        LOG_ERROR << "Invalid devices entry in " << settings_file_path;
-                        return -1;
-                    }
-                    settings.devices.push_back(item.as<std::string>());
-                }
-            }
-
-            if (d.contains("secrets") && !d["secrets"].is_null())
-            {
-                if (!d["secrets"].is_array())
-                    return -1;
-                for (const auto &item : d["secrets"].array_range())
-                {
-                    if (!item.is<std::string>() || !is_valid_secret_name(item.as<std::string>()))
-                    {
-                        LOG_ERROR << "Invalid secrets entry in " << settings_file_path;
-                        return -1;
-                    }
-                    settings.secrets.push_back(item.as<std::string>());
-                }
-            }
-
-            if (d.contains("volumes") && !d["volumes"].is_null())
-            {
-                if (!d["volumes"].is_array())
-                    return -1;
-                for (const auto &item : d["volumes"].array_range())
-                {
-                    std::string vsrc, vdst;
-                    if (!item.is<std::string>() || !is_valid_volume_spec(item.as<std::string>(), vsrc, vdst))
-                    {
-                        LOG_ERROR << "Invalid volumes entry in " << settings_file_path;
-                        return -1;
-                    }
-                    settings.volumes.push_back(item.as<std::string>());
-                }
+                return -1;
             }
         }
         catch (const std::exception &e)
@@ -973,7 +800,7 @@ namespace hp
      */
     int start_instance_setup(std::string_view username)
     {
-        if (!is_valid_sashi_username(username))
+        if (!util::is_valid_sashi_username(username))
         {
             LOG_ERROR << "Invalid instance username for setup service: " << username;
             return -1;
@@ -1083,18 +910,15 @@ namespace hp
      */
     int docker_start(std::string_view username, std::string_view container_name)
     {
-        if (is_swarm_instance(username))
-        {
-            const std::string svc_name = swarm_service_name(container_name);
-            const std::string command = "DOCKER_HOST=unix:///run/user/$(id -u " + std::string(username) +
-                                        ")/docker.sock " + conf::ctx.exe_dir +
-                                        "/dockerbin/docker service scale --detach=true " + shell_quote_arg(svc_name + "=1");
-            return system(command.c_str()) == 0 ? 0 : -1;
-        }
-        const int len = 100 + username.length() + conf::ctx.exe_dir.length() + container_name.length();
-        char command[len];
-        sprintf(command, DOCKER_START, username.data(), conf::ctx.exe_dir.data(), container_name.data());
-        return system(command) == 0 ? 0 : -1;
+        if (!util::is_valid_sashi_username(username))
+            return -1;
+        std::string live_svc;
+        const bool swarm = is_swarm_instance(username, &live_svc);
+        const std::string svc_target = !live_svc.empty() ? live_svc : swarm_service_name(container_name);
+        const std::string subcmd = swarm
+                                       ? ("service scale --detach=true " + util::shell_quote(svc_target + "=1"))
+                                       : ("start " + util::shell_quote(container_name));
+        return system(build_docker_cmd(username, subcmd).c_str()) == 0 ? 0 : -1;
     }
 
     /**
@@ -1105,18 +929,15 @@ namespace hp
      */
     int docker_stop(std::string_view username, std::string_view container_name)
     {
-        if (is_swarm_instance(username))
-        {
-            const std::string svc_name = swarm_service_name(container_name);
-            const std::string command = "DOCKER_HOST=unix:///run/user/$(id -u " + std::string(username) +
-                                        ")/docker.sock " + conf::ctx.exe_dir +
-                                        "/dockerbin/docker service scale --detach=true " + shell_quote_arg(svc_name + "=0");
-            return system(command.c_str()) == 0 ? 0 : -1;
-        }
-        const int len = 99 + username.length() + conf::ctx.exe_dir.length() + container_name.length();
-        char command[len];
-        sprintf(command, DOCKER_STOP, username.data(), conf::ctx.exe_dir.data(), container_name.data());
-        return system(command) == 0 ? 0 : -1;
+        if (!util::is_valid_sashi_username(username))
+            return -1;
+        std::string live_svc;
+        const bool swarm = is_swarm_instance(username, &live_svc);
+        const std::string svc_target = !live_svc.empty() ? live_svc : swarm_service_name(container_name);
+        const std::string subcmd = swarm
+                                       ? ("service scale --detach=true " + util::shell_quote(svc_target + "=0"))
+                                       : ("stop " + util::shell_quote(container_name));
+        return system(build_docker_cmd(username, subcmd).c_str()) == 0 ? 0 : -1;
     }
 
     /**
@@ -1127,18 +948,15 @@ namespace hp
      */
     int docker_remove(std::string_view username, std::string_view container_name)
     {
-        if (is_swarm_instance(username))
-        {
-            const std::string svc_name = swarm_service_name(container_name);
-            const std::string command = "DOCKER_HOST=unix:///run/user/$(id -u " + std::string(username) +
-                                        ")/docker.sock " + conf::ctx.exe_dir +
-                                        "/dockerbin/docker service rm " + shell_quote_arg(svc_name);
-            return system(command.c_str()) == 0 ? 0 : -1;
-        }
-        const int len = 100 + username.length() + conf::ctx.exe_dir.length() + container_name.length();
-        char command[len];
-        sprintf(command, DOCKER_REMOVE, username.data(), conf::ctx.exe_dir.data(), container_name.data());
-        return system(command) == 0 ? 0 : -1;
+        if (!util::is_valid_sashi_username(username))
+            return -1;
+        std::string live_svc;
+        const bool swarm = is_swarm_instance(username, &live_svc);
+        const std::string svc_target = !live_svc.empty() ? live_svc : swarm_service_name(container_name);
+        const std::string subcmd = swarm
+                                       ? ("service rm " + util::shell_quote(svc_target))
+                                       : ("rm -f " + util::shell_quote(container_name));
+        return system(build_docker_cmd(username, subcmd).c_str()) == 0 ? 0 : -1;
     }
 
     /**
@@ -1209,11 +1027,8 @@ namespace hp
             LOG_ERROR << errno << ": Error creating temporary directory to create contract folder.";
             return -1;
         }
-        const std::string source_path = conf::ctx.contract_template_path + "/*";
-        int len = 25 + source_path.length();
-        char cp_command[len];
-        sprintf(cp_command, COPY_DIR, source_path.data(), temp_dirpath);
-        if (system(cp_command) != 0)
+        const std::string cp_command = "cp -r " + util::shell_quote(conf::ctx.contract_template_path) + "/. " + util::shell_quote(temp_dirpath);
+        if (system(cp_command.c_str()) != 0)
         {
             LOG_ERROR << errno << ": Default contract copying failed to " << temp_dirpath;
             return -1;
@@ -1265,24 +1080,17 @@ namespace hp
         close(config_fd);
 
         // Move the contract to contract dir
-        len = 22 + contract_dir.length();
-        char mv_command[len];
-        sprintf(mv_command, MOVE_DIR, temp_dirpath, contract_dir.data());
-        if (system(mv_command) != 0)
+        const std::string mv_command = "mv " + util::shell_quote(temp_dirpath) + " " + util::shell_quote(contract_dir);
+        if (system(mv_command.c_str()) != 0)
         {
             LOG_ERROR << "Default contract moving failed to " << contract_dir;
             return -1;
         }
 
-        // Transfer ownership to the instance user.
-        len = 12 + (username.length() * 2) + contract_dir.length();
-        char own_command[len];
-        sprintf(own_command, CHOWN_DIR, username.data(), username.data(), contract_dir.data());
-        len = 11 + 4 + contract_dir.length();
-        // Give group write access to the contract directory, So contract user can write into it.
-        char perm_command[len];
-        sprintf(perm_command, CHMOD_DIR, "0775", contract_dir.data());
-        if (system(own_command) != 0 || system(perm_command) != 0)
+        // Transfer ownership to the instance user and give group write access for contract user.
+        const std::string own_command = "chown -R " + util::shell_quote(std::string(username) + ":" + std::string(username)) + " " + util::shell_quote(contract_dir);
+        const std::string perm_command = "chmod -R 0775 " + util::shell_quote(contract_dir);
+        if (system(own_command.c_str()) != 0 || system(perm_command.c_str()) != 0)
         {
             LOG_ERROR << "Changing contract ownership and permissions failed " << contract_dir;
             return -1;
@@ -1308,13 +1116,15 @@ namespace hp
      */
     int check_instance_status(std::string_view username, std::string_view container_name, std::string &status)
     {
+        if (!util::is_valid_sashi_username(username))
+            return -1;
+
         if (is_swarm_instance(username))
         {
             const std::string svc_name = swarm_service_name(container_name);
-            const std::string command = "DOCKER_HOST=unix:///run/user/$(id -u " + std::string(username) +
-                                        ")/docker.sock " + conf::ctx.exe_dir +
-                                        "/dockerbin/docker service ps --filter desired-state=running --format '{{.CurrentState}}' " +
-                                        shell_quote_arg(svc_name) + " | head -n 1";
+            const std::string command = build_docker_cmd(
+                username,
+                "service ps --filter desired-state=running --format '{{.CurrentState}}' " + util::shell_quote(svc_name) + " | head -n 1");
             char buffer[64] = {0};
             if (util::execute_bash_cmd(command.c_str(), buffer, sizeof(buffer)) == -1)
             {
@@ -1329,17 +1139,16 @@ namespace hp
             return 0;
         }
 
-        const int len = 136 + username.length() + conf::ctx.exe_dir.length() + container_name.length();
-        char command[len];
-        sprintf(command, DOCKER_STATUS, username.data(), conf::ctx.exe_dir.data(), container_name.data());
-
-        char buffer[20];
-
-        if (util::execute_bash_cmd(command, buffer, 20) == -1)
+        const std::string command = build_docker_cmd(
+            username,
+            "inspect --format='{{json .State.Status}}' " + util::shell_quote(container_name));
+        char buffer[20] = {0};
+        if (util::execute_bash_cmd(command.c_str(), buffer, sizeof(buffer)) == -1)
             return -1;
 
         status = buffer;
-        status = status.substr(1, status.length() - 3);
+        if (status.length() >= 3)
+            status = status.substr(1, status.length() - 3);
 
         return 0;
     }

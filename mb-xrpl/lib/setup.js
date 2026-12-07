@@ -50,6 +50,16 @@ class Setup {
         return parts.length > 2 ? parts.slice(1).join('.') : clean;
     }
 
+    #toBool(val, fallback = false) {
+        if (typeof val === 'boolean') return val;
+        if (typeof val === 'string') {
+            const lower = val.trim().toLowerCase();
+            if (lower === 'true') return true;
+            if (lower === 'false') return false;
+        }
+        return fallback;
+    }
+
     #applyConfigDefaults(cfg, hostDomain = "", proxyOpts = {}) {
         const defaultBlacklist = [];
         const baseDomain = this.#deriveBaseDomain(hostDomain);
@@ -60,7 +70,7 @@ class Setup {
 
         cfg.proxy = {
             tls_type: proxyOpts.tls_type ?? "",
-            wildcard: proxyOpts.wildcard ?? "false",
+            wildcard: this.#toBool(proxyOpts.wildcard, false),
             npm_url: proxyOpts.npm_url ?? "",
             ip: proxyOpts.ip ?? "",
             dns_resolver: proxyOpts.dns_resolver || "1.1.1.1",
@@ -68,24 +78,31 @@ class Setup {
             blacklist: defaultBlacklist,
             ...(cfg.proxy || {})
         };
+        cfg.proxy.wildcard = this.#toBool(cfg.proxy.wildcard, false);
 
         cfg.evrpanel = {
-            reserveEmptyRepSlot: "false",
+            reserveEmptyRepSlot: false,
             hostAccessWhitelist: [],
-            shareXahauNode: "false",
-            shareXRPLNode: "false",
-            shareCustomHost: "false",
+            shareXahauNode: false,
+            shareXRPLNode: false,
+            shareCustomHost: false,
             customHostDomain: "",
             ...(cfg.evrpanel || {})
         };
+        cfg.evrpanel.reserveEmptyRepSlot = this.#toBool(cfg.evrpanel.reserveEmptyRepSlot, false);
+        cfg.evrpanel.shareXahauNode = this.#toBool(cfg.evrpanel.shareXahauNode, false);
+        cfg.evrpanel.shareXRPLNode = this.#toBool(cfg.evrpanel.shareXRPLNode, false);
+        cfg.evrpanel.shareCustomHost = this.#toBool(cfg.evrpanel.shareCustomHost, false);
 
         cfg.host = {
             emailAddress: cfg.host?.emailAddress || "",
-            blockRepPull: "false",
-            blockAllPull: "false",
+            blockRepPull: false,
+            blockAllPull: false,
             imageBlockList: [],
             ...(cfg.host || {})
         };
+        cfg.host.blockRepPull = this.#toBool(cfg.host.blockRepPull, false);
+        cfg.host.blockAllPull = this.#toBool(cfg.host.blockAllPull, false);
 
         return cfg;
     }

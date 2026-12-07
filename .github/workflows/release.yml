@@ -65,22 +65,37 @@ jobs:
           make installer
 
       - name: Prepare release assets
+        env:
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.release_tag }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
         run: |
           mkdir -p dist
           cp build/installer.tar.gz build/setup-jshelper.tar.gz dist/
-          if [ -n "${{ vars.RESOURCES_REPO }}" ]; then
-            owner="${TARGET_REPO%%/*}"
-            name="${TARGET_REPO#*/}"
-            sed -E \
-              -e "s|^([[:space:]]*repo_owner=).*|\1\"${owner}\"|" \
-              -e "s|^([[:space:]]*repo_name=).*|\1\"${name}\"|" \
-              installer/setup.sh >dist/setup.sh
-            grep -Eq "^[[:space:]]*repo_owner=\"${owner}\"$" dist/setup.sh
-            grep -Eq "^[[:space:]]*repo_name=\"${name}\"$" dist/setup.sh
-          else
-            # Keep definitions.json & license URLs pointed at EvernodeXRPL/evernode-resources when RESOURCES_REPO is unset.
-            cp installer/setup.sh dist/setup.sh
+          owner="${TARGET_REPO%%/*}"
+          name="${TARGET_REPO#*/}"
+          is_pre="false"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            [ "$INPUT_PRERELEASE" = "true" ] && is_pre="true"
+          elif [[ "$TAG" == *-* ]]; then
+            is_pre="true"
           fi
+          sed_args=(
+            -e "s|^([[:space:]]*release_repo_owner=).*|\1\"${owner}\"|"
+            -e "s|^([[:space:]]*release_repo_name=).*|\1\"${name}\"|"
+            -e "s|^([[:space:]]*release_allow_prerelease=).*|\1\"${is_pre}\"|"
+          )
+          if [ -n "${{ vars.RESOURCES_REPO }}" ]; then
+            # Full custom resources repo (hosts definitions.json & license as well as releases).
+            sed_args+=(
+              -e "s|^([[:space:]]*repo_owner=).*|\1\"${owner}\"|"
+              -e "s|^([[:space:]]*repo_name=).*|\1\"${name}\"|"
+            )
+          fi
+          sed -E "${sed_args[@]}" installer/setup.sh >dist/setup.sh
+          grep -Eq "^[[:space:]]*release_repo_owner=\"${owner}\"$" dist/setup.sh
+          grep -Eq "^[[:space:]]*release_repo_name=\"${name}\"$" dist/setup.sh
+          grep -Eq "^[[:space:]]*release_allow_prerelease=\"${is_pre}\"$" dist/setup.sh
           (cd dist && sha256sum installer.tar.gz setup-jshelper.tar.gz setup.sh >SHA256SUMS)
           ls -lh dist/
 

@@ -3,7 +3,7 @@
 
 namespace util
 {
-    static std::string shell_quote(std::string_view s)
+    std::string shell_quote(std::string_view s)
     {
         std::string quoted;
         quoted.reserve(s.size() + 2);
@@ -17,6 +17,130 @@ namespace util
         }
         quoted.push_back('\'');
         return quoted;
+    }
+
+    /**
+     * Validates that a username strictly matches Sashimono's generated user format (^sashi[0-9]+$).
+     */
+    bool is_valid_sashi_username(std::string_view username)
+    {
+        if (username.size() < 6 || username.size() > 32 || username.substr(0, 5) != "sashi")
+            return false;
+        for (size_t i = 5; i < username.size(); i++)
+        {
+            if (username[i] < '0' || username[i] > '9')
+                return false;
+        }
+        return true;
+    }
+
+    /**
+     * Validates that a stripped Docker image reference contains only safe reference characters
+     * and cannot be parsed as a CLI option or shell metacharacter sequence.
+     */
+    bool is_valid_docker_image_ref(std::string_view ref)
+    {
+        if (ref.empty() || ref.size() > 512 || ref.front() == '-' || ref.front() == ':')
+            return false;
+        for (const char c : ref)
+        {
+            const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                            c == '.' || c == '_' || c == '-' || c == '/' || c == ':' || c == '@';
+            if (!ok)
+                return false;
+        }
+        return true;
+    }
+
+    /**
+     * Validates a safe Linux capability name (e.g. NET_ADMIN).
+     */
+    bool is_valid_cap_name(std::string_view cap)
+    {
+        if (cap.empty() || cap.size() > 32)
+            return false;
+        for (const char c : cap)
+        {
+            if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'))
+                return false;
+        }
+        return true;
+    }
+
+    /**
+     * Validates a host:ip mapping entry for --host / --add-host.
+     */
+    bool is_valid_host_mapping(std::string_view mapping)
+    {
+        const size_t colon = mapping.find(':');
+        if (colon == std::string_view::npos || colon == 0 || colon + 1 >= mapping.size() || mapping.size() > 256)
+            return false;
+        const std::string_view host = mapping.substr(0, colon);
+        const std::string_view ip = mapping.substr(colon + 1);
+        for (const char c : host)
+        {
+            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_'))
+                return false;
+        }
+        for (const char c : ip)
+        {
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') || c == '.' || c == ':'))
+                return false;
+        }
+        return true;
+    }
+
+    /**
+     * Validates a safe Docker secret name.
+     */
+    bool is_valid_secret_name(std::string_view s)
+    {
+        if (s.empty() || s.size() > 64 || s.front() == '-')
+            return false;
+        for (const char c : s)
+        {
+            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'))
+                return false;
+        }
+        return true;
+    }
+
+    /**
+     * Validates a safe /dev/... device path.
+     */
+    bool is_valid_device_path(std::string_view dev)
+    {
+        if (dev.size() <= 5 || dev.size() > 72 || dev.substr(0, 5) != "/dev/" || dev.find("..") != std::string_view::npos)
+            return false;
+        for (size_t i = 5; i < dev.size(); i++)
+        {
+            const char c = dev[i];
+            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' || c == '/'))
+                return false;
+        }
+        return true;
+    }
+
+    /**
+     * Validates a named Docker volume mount spec "source:/target" (no path traversal, cannot shadow /contract).
+     */
+    bool is_valid_volume_spec(std::string_view spec, std::string &src, std::string &dst)
+    {
+        const size_t colon = spec.find(':');
+        if (colon == std::string_view::npos || colon == 0 || colon + 1 >= spec.size() || spec.size() > 140)
+            return false;
+        const std::string_view s = spec.substr(0, colon);
+        const std::string_view d = spec.substr(colon + 1);
+        if (!is_valid_secret_name(s) || d.size() < 2 || d.front() != '/' || d.find("..") != std::string_view::npos || d == "/contract")
+            return false;
+        for (const char c : d)
+        {
+            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' || c == '/'))
+                return false;
+        }
+        src = std::string(s);
+        dst = std::string(d);
+        return true;
     }
 
     const std::string to_hex(const std::string_view bin)

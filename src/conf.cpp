@@ -78,7 +78,7 @@ namespace conf
             cfg.timeouts.docker_create_secs = DEFAULT_DOCKER_CREATE_TIMEOUT_SECS;
             cfg.timeouts.acquire_lease_secs = DEFAULT_ACQUIRE_LEASE_TIMEOUT_SECS;
             cfg.timeouts.acquire_wait_secs = DEFAULT_ACQUIRE_WAIT_TIMEOUT_SECS;
-            cfg.timeouts_section_complete = true;
+            ctx.timeouts_section_complete = true;
 
             cfg.log.max_file_count = 50;
             cfg.log.max_mbytes_per_file = 10;
@@ -283,6 +283,8 @@ namespace conf
         // docker
         {
             jpath = "docker";
+            cfg.docker.allow_net_admin = false;
+            ctx.docker_allow_net_admin_present = false;
 
             try
             {
@@ -290,6 +292,11 @@ namespace conf
 
                 if (docker.contains("registry_port"))
                     cfg.docker.registry_port = docker["registry_port"].as<uint16_t>();
+                if (docker.contains("allow_net_admin"))
+                {
+                    cfg.docker.allow_net_admin = docker["allow_net_admin"].as<bool>();
+                    ctx.docker_allow_net_admin_present = true;
+                }
             }
             catch (const std::exception &e)
             {
@@ -302,7 +309,7 @@ namespace conf
         {
             jpath = "timeouts";
             cfg.timeouts = timeout_config{};
-            cfg.timeouts_section_complete = false;
+            ctx.timeouts_section_complete = false;
 
             if (d.contains("timeouts"))
             {
@@ -331,7 +338,7 @@ namespace conf
                         cfg.timeouts.acquire_wait_secs = timeouts["acquire_wait_secs"].as<uint32_t>();
                         has_wait = true;
                     }
-                    cfg.timeouts_section_complete = (has_pull && has_create && has_acquire && has_wait);
+                    ctx.timeouts_section_complete = (has_pull && has_create && has_acquire && has_wait);
                 }
                 catch (const std::exception &e)
                 {
@@ -412,6 +419,7 @@ namespace conf
         {
             jsoncons::ojson docker_config;
             docker_config.insert_or_assign("registry_port", cfg.docker.registry_port);
+            docker_config.insert_or_assign("allow_net_admin", cfg.docker.allow_net_admin);
             d.insert_or_assign("docker", docker_config);
         }
 
@@ -539,7 +547,6 @@ namespace conf
         const std::pair<const char *, uint32_t> timeout_checks[] = {
             {"timeouts.docker_pull_secs", cfg.timeouts.docker_pull_secs},
             {"timeouts.docker_create_secs", cfg.timeouts.docker_create_secs},
-            {"timeouts.acquire_lease_secs", cfg.timeouts.acquire_lease_secs},
             {"timeouts.acquire_wait_secs", cfg.timeouts.acquire_wait_secs}};
         for (const auto &[name, val] : timeout_checks)
         {
@@ -549,6 +556,23 @@ namespace conf
                           << MIN_TIMEOUT_SECS << " and " << MAX_TIMEOUT_SECS << " seconds.\n";
                 return -1;
             }
+        }
+        // acquire_lease_secs == 0 means auto (use individual step timeouts); otherwise enforce [MIN, MAX].
+        if (cfg.timeouts.acquire_lease_secs != 0 &&
+            (cfg.timeouts.acquire_lease_secs < MIN_TIMEOUT_SECS || cfg.timeouts.acquire_lease_secs > MAX_TIMEOUT_SECS))
+        {
+            std::cerr << "Invalid value for timeouts.acquire_lease_secs (" << cfg.timeouts.acquire_lease_secs
+                      << "). Must be 0 (auto/step-driven) or between "
+                      << MIN_TIMEOUT_SECS << " and " << MAX_TIMEOUT_SECS << " seconds.\n";
+            return -1;
+        }
+        if (cfg.timeouts.acquire_lease_secs > 0 &&
+            cfg.timeouts.acquire_lease_secs < (cfg.timeouts.docker_pull_secs + cfg.timeouts.docker_create_secs))
+        {
+            std::cerr << "Warning: timeouts.acquire_lease_secs (" << cfg.timeouts.acquire_lease_secs
+                      << "s) is less than docker_pull_secs + docker_create_secs ("
+                      << (cfg.timeouts.docker_pull_secs + cfg.timeouts.docker_create_secs)
+                      << "s); slow creations may be aborted after succeeding. Set 0 for step-driven mode.\n";
         }
 
         return 0;

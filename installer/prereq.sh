@@ -27,7 +27,7 @@ stage "Installing dependencies"
 # Added --allow-releaseinfo-change
 # To fix - Repository 'https://apprepo.vultr.com/ubuntu universal InRelease' changed its 'Codename' value from 'buster' to 'universal'
 apt-get update --allow-releaseinfo-change
-apt-get install -y uidmap fuse3 cgroup-tools quota curl openssl jq python3 python3-nacl python3-cryptography nftables unzip dnsutils file
+apt-get install -y uidmap fuse3 cgroup-tools quota curl openssl jq python3 python3-nacl python3-cryptography nftables unzip dnsutils file apparmor
 apt-get install -y xxd || true
 
 # uidmap        # Required for rootless docker.

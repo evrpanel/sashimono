@@ -63,9 +63,15 @@ int check_config_changes()
         updated = true;
     }
 
-    if (!conf::cfg.timeouts_section_complete)
+    if (!conf::ctx.timeouts_section_complete)
     {
-        conf::cfg.timeouts_section_complete = true;
+        conf::ctx.timeouts_section_complete = true;
+        updated = true;
+    }
+
+    if (!conf::ctx.docker_allow_net_admin_present)
+    {
+        conf::ctx.docker_allow_net_admin_present = true;
         updated = true;
     }
 

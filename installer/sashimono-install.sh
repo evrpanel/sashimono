@@ -32,6 +32,7 @@ fallback_rippled_servers=${24}
 script_dir=$(dirname "$(realpath "$0")")
 # Fallback for upgrades started from a setup.sh older than the firewall service.
 FIREWALL_SERVICE=${FIREWALL_SERVICE:-sashimono-firewall}
+INTERACTIVE=${INTERACTIVE:-true}
 desired_slirp4netns_version="1.2.1"
 desired_slirp4netns_sha256_x86_64="cb1d7b7f9bc946c6179efdb8e069d5ee673c3f135668da6bf54f2ed689981833"
 desired_slirp4netns_sha256_aarch64="da4d301ffe36a0edf1cc769059c1f89eadd1afeba285636bcb2f250a6cffffed"
@@ -102,6 +103,7 @@ function info() {
 function confirm() {
     local prompt="$1"
     local defaultChoice=${2:-y} #Default choice is set to 'y' if $2 parameter is not provided.
+    local quietChoice=${3:-$defaultChoice}
 
     local choiceDisplay="[Y/n]"
     if [ "$defaultChoice" == "n" ]; then
@@ -109,11 +111,16 @@ function confirm() {
     fi
 
     info "$prompt $choiceDisplay "
-    local yn=""
-    read yn </dev/tty
+    local yn="$quietChoice"
+    if [ "${INTERACTIVE:-true}" == "true" ]; then
+        yn=""
+        read yn </dev/tty
+    else
+        info "$yn (auto)"
+    fi
 
     # Default choice is 'y'
-    [ -z $yn ] && yn="$defaultChoice"
+    [ -z "$yn" ] && yn="$defaultChoice"
     while ! [[ $yn =~ ^[Yy|Nn]$ ]]; do
         read -ep "'y' or 'n' expected: " yn </dev/tty
     done
@@ -140,6 +147,19 @@ function multi_choice() {
         [[ $default_choice -eq $i ]] && info "($i) ${choice^^}" || info "($i) $choice"
         i=$((i + 1))
     done
+
+    if [ "${INTERACTIVE:-true}" != "true" ]; then
+        # Avoid blocking on /dev/tty or infinite recursive Retry loops in non-interactive (-q) mode.
+        multi_choice_result="${ADDR[$((default_choice - 1))]}"
+        for choice in "${ADDR[@]}"; do
+            if [ "$choice" == "Abort" ]; then
+                multi_choice_result="Abort"
+                break
+            fi
+        done
+        info "$multi_choice_result (auto)"
+        return 0
+    fi
 
     local choice=""
     read choice </dev/tty
@@ -388,7 +408,7 @@ function mint_leases() {
         if [[ "$res" == "LEASE_AMT_ERR" ]] || [[ "$res" == "LEASE_IP_ERR" ]]; then
             local err_msg="EVR valuations"
             [[ "$res" == "LEASE_IP_ERR" ]] && err_msg="outbound IPs"
-            if confirm "Existing lease $err_msg are inconsistent with the configuration! Do you want to burn minted tokens? (N will abort the installation)" "n"; then
+            if confirm "Existing lease $err_msg are inconsistent with the configuration! Do you want to burn minted tokens? (N will abort the installation)" "n" "y"; then
                 burn_leases && mint_leases "$@" && return 0
             else
                 abort
@@ -543,8 +563,12 @@ rm -r "$tmp"
         -out $SASHIMONO_DATA/contract_template/cfg/tlscert.pem -subj "/C=HP/CN=$(jq -r '.hp.host_address' $SASHIMONO_DATA/sa.cfg)"
 
 # Install Sashimono agent binaries into sashimono bin dir.
-cp "$script_dir"/{sagent,hpfs,user-cgcreate.sh,user-firewall.sh,user-install.sh,dns_evernode.sh,user-uninstall.sh,docker-registry-uninstall.sh} $SASHIMONO_BIN
+cp "$script_dir"/{sagent,hpfs,user-cgcreate.sh,user-firewall.sh,user-install.sh,authz.py,swarm_autolock.py,domain_ssl_update.sh,host-hardening.sh,dns_evernode.sh,user-uninstall.sh,docker-registry-uninstall.sh} $SASHIMONO_BIN
 chmod -R +x $SASHIMONO_BIN
+chown root:root "$SASHIMONO_BIN"/{user-install.sh,authz.py,swarm_autolock.py,domain_ssl_update.sh,host-hardening.sh}
+chmod 0755 "$SASHIMONO_BIN"/{user-install.sh,authz.py,swarm_autolock.py,host-hardening.sh}
+chmod 0700 "$SASHIMONO_BIN/domain_ssl_update.sh"
+ln -sfn "$SASHIMONO_BIN/domain_ssl_update.sh" "$SASHIMONO_DATA/domain_ssl_update.sh"
 
 # Setup tls certs used for contract instance websockets.
 [ "$UPGRADE" == "0" ] && setup_tls_certs
@@ -717,6 +741,10 @@ if [ -f $SASHIMONO_DATA/sa.cfg ]; then
 elif [ ! -f "$SASHIMONO_CONFIG" ]; then
     ! $SASHIMONO_BIN/sagent new $SASHIMONO_DATA $inetaddr $init_peer_port $init_user_port $init_gp_tcp_port $init_gp_udp_port $DOCKER_REGISTRY_PORT \
         $total_instance_count $cpu_micro_sec $ram_kb $swap_kb $disk_kb && abort
+    if [ "${ALLOW_NET_ADMIN:-false}" == "true" ]; then
+        tmp=$(mktemp)
+        jq '.docker.allow_net_admin = true' "$SASHIMONO_CONFIG" >"$tmp" && mv "$tmp" "$SASHIMONO_CONFIG" && chmod 644 "$SASHIMONO_CONFIG"
+    fi
 fi
 
 if [[ -f "$MB_XRPL_CONFIG" ]]; then
@@ -804,6 +832,10 @@ if [ "$UPGRADE" == "0" ]; then
     mint_leases || abort
     echo "Registered host on Evernode."
 fi
+
+# Apply host-level hardening (Yama ptrace lock, evernode_api/sshd AppArmor confinement, API file perms).
+stage "Applying host security hardening"
+"$SASHIMONO_BIN/host-hardening.sh" apply || info "Warning: host-hardening.sh reported a non-fatal error."
 
 # If there's no pending reboot, start the sashimono and message board services now. Otherwise
 # they'll get started at next startup.

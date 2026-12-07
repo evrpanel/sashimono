@@ -4,7 +4,6 @@
 #include "pchheader.hpp"
 #include "hpfs_manager.hpp"
 #include "conf.hpp"
-#include "conf.hpp"
 #include "msg/msg_common.hpp"
 
 namespace hp
@@ -48,6 +47,9 @@ namespace hp
         bool run_contract = true;
         bool read_only = false;
         std::string image;
+        std::string source_image;
+        std::string image_version;
+        std::string image_switches;
         std::string entrypoint;
         std::vector<std::string> command;
         std::vector<std::string> cap_add;
