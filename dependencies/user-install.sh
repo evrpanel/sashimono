@@ -400,6 +400,15 @@ function fetch_security_api_pubkey() {
     return 1
 }
 
+function check_local_host_api() {
+    local raw_resp="" extracted_key=""
+    raw_resp=$(curl --max-redirs 0 -f -s -m 10 "http://127.0.0.1:3000/api-swarmunlock" 2>/dev/null || true)
+    if [[ -n "$raw_resp" ]]; then
+        extracted_key=$(printf '%s' "$raw_resp" | jq -r '.' 2>/dev/null || true)
+    fi
+    [[ -n "$extracted_key" ]] && printf '%s\n' "$extracted_key" | openssl pkey -pubin -noout >/dev/null 2>&1
+}
+
 # Check if image is within host's blocklist (before creating user).
 mapfile -t IMAGE_BLOCK_LIST < <(jq -r '.host.imageBlockList // [] | .[] | select(length > 0)' "$MBXRPL_CONFIG" 2>/dev/null || true)
 for pattern in ${IMAGE_BLOCK_LIST[@]+"${IMAGE_BLOCK_LIST[@]}"}; do
@@ -482,6 +491,7 @@ internal_vol_values=()
 internal_readonly="false"
 internal_block_exploits="1"
 internal_security="low"
+explicit_security="false"
 internal_security_api="http://127.0.0.1:3000/api-swarmunlock"
 custom_security_api="false"
 security_api_checked="false"
@@ -555,6 +565,7 @@ for ((i = 0; i < ${#image_array[@]}; i += 2)); do
             echo "found block_exploits setting, switching off proxy host block-exploits(mod-security)"
         fi
     elif [[ "$image_array_name" == "seclevel" || "$image_array_name" == "security" ]]; then
+        explicit_security="true"
         if [[ "$image_array_value" =~ ^(none|low|mid|high)$ ]]; then
             internal_security="$image_array_value"
         else
@@ -563,6 +574,7 @@ for ((i = 0; i < ${#image_array[@]}; i += 2)); do
     elif [[ "$image_array_name" == "sec" && "$image_array_value" =~ ^(none|low|mid|high)$ ]]; then
         # Legacy compatibility: --sec--none|low|mid|high sets security level (use --seclevel--... going forward).
         echo "Note: --sec--$image_array_value is deprecated for security level; please use --seclevel--$image_array_value."
+        explicit_security="true"
         internal_security="$image_array_value"
     elif [[ "$image_array_name" == "securityapi" ]]; then
         processed_api_value=$(decode_tag_value "${image_array_value#*-}")
@@ -575,10 +587,9 @@ for ((i = 0; i < ${#image_array[@]}; i += 2)); do
             security_api_checked="false"
             security_api_ok="false"
             cached_security_api_pubkey=""
-            if fetch_security_api_pubkey; then
+            if [[ "$explicit_security" != "true" ]]; then
                 internal_security="mid"
-            else
-                internal_security="low"
+                explicit_security="true"
             fi
         fi
     elif [[ "$image_array_name" == "extend" || "$image_array_name" == "access" ]]; then
@@ -649,6 +660,21 @@ if [[ "$is_reputation_image" == "true" || "$swarm_disabled" == "true" ]]; then
     echo "Docker swarm mode disabled (reputation=$is_reputation_image, swarm_disabled=$swarm_disabled)."
 else
     custom_docker_settings="true"
+fi
+
+# Guard explicit --seclevel--mid / --seclevel--high (and legacy --sec--mid/high) against stock hosts with no working unlock API.
+if [[ "$explicit_security" == "true" && "$custom_docker_settings" == "true" ]]; then
+    if [[ "$internal_security" == "mid" ]]; then
+        if ! fetch_security_api_pubkey; then
+            echo "❌ [ERROR] --seclevel--mid requires a working unlock API at ${internal_security_api:-none}." >&2
+            echo "NO_SECURITY_API,INST_ERR" && exit 1
+        fi
+    elif [[ "$internal_security" == "high" ]]; then
+        if ! check_local_host_api; then
+            echo "❌ [ERROR] --seclevel--high requires an active host API at http://127.0.0.1:3000/api-swarmunlock for tenant manual unlock." >&2
+            echo "NO_SECURITY_API,INST_ERR" && exit 1
+        fi
+    fi
 fi
 
 # Determine run_contract boolean for container.cfg (read by hp_manager.cpp).
@@ -842,7 +868,9 @@ echo "unix://$user_dir/.local/lib/docker/plugins/authz.sock" | sudo -u "$user" t
 sudo -u "$user" touch "$user_dir/.local/lib/docker/plugins/authz/authz.log"
 
 if [[ "$internal_security" = "low" ]]; then
-    if fetch_security_api_pubkey; then
+    if [[ "$explicit_security" == "true" ]]; then
+        echo "✅ [INFO] explicit security level setting is on low (--autolock disabled)." | tee -a "$user_dir/.local/lib/docker/plugins/authz/authz.log" >&2
+    elif fetch_security_api_pubkey; then
         internal_security="mid"
         echo "✅ [INFO] auto security level setting is on $internal_security as default API endpoint test passed, endpoint $internal_security_api" | tee -a "$user_dir/.local/lib/docker/plugins/authz/authz.log" >&2
     else
@@ -975,9 +1003,13 @@ if [[ "$internal_security" == "mid" ]] || [[ "$internal_security" == "high" ]]; 
     post_script='ExecStartPost=/bin/bash -c '\'' \
         log_file="'"${user_dir}"'/.local/lib/docker/plugins/authz/authz.log"; api_address=$(cat "'"${user_dir}"'/.local/share/docker/swarm/certificates/swmkey_apiAddress.txt" 2>/dev/null); api_encrypted_key=$(cat "'"${user_dir}"'/.local/share/docker/swarm/certificates/swmkey_apiKey.txt" 2>/dev/null); api_container=$(cat "'"${user_dir}"'/.local/share/docker/swarm/certificates/swmkey_apiContainer.txt" 2>/dev/null); json_data=$(printf "{\134\134\042encrypted_key\134\134\042:\134\134\042%%s\134\134\042,\134\134\042container_name\134\134\042:\134\134\042%%s\134\134\042}" "$api_encrypted_key" "$api_container"); \
         [[ ! -f "'"${user_dir}"'/.local/share/docker/swarm/certificates/swmkey_instanceKey.txt" ]] && { echo -e "\\U0001F7E2 [INFO] swarm unlock not needed on 1st setup/boot" | tee -a "$log_file" >&2; exit 0; }; \
+        aa=$(cat /sys/module/apparmor/parameters/enabled 2>/dev/null); pt=$(cat /proc/sys/kernel/yama/ptrace_scope 2>/dev/null); \
+        [[ "$aa" != "Y" || "$pt" != "3" ]] && { curl -sf --retry 10 --retry-delay 3 --retry-connrefused -m 15 -X POST "http://127.0.0.1:3000/api-swarmunlock?repair=1" >/dev/null 2>&1; sleep 5; aa=$(cat /sys/module/apparmor/parameters/enabled 2>/dev/null); pt=$(cat /proc/sys/kernel/yama/ptrace_scope 2>/dev/null); }; \
+        [[ "$aa" != "Y" || "$pt" != "3" ]] && { echo -e "\\U0000274C [SECURITY] unconfined (aa=${aa:-N} pt=${pt:-?}) — unlock blocked" | tee -a "$log_file" >&2; exit 0; }; \
         [[ -z "$api_address" ]] && [[ -z "$api_encrypted_key" ]] && { echo -e "\\U0000274C [ERROR] no API settings to unlock swarm. manual unlock needed." | tee -a "$log_file" >&2; exit 0; }; \
-        sleep 5; decrypted_key=$(curl -s -f -X POST -H "Content-Type: application/json" -d "$json_data" "$api_address" 2>>"$log_file") || { echo -e "\\U0000274C [ERROR] API call to $api_address failed" | tee -a "$log_file" >&2; exit 0; }; \
+        sleep 5; decrypted_key=$(curl -sf --retry 10 --retry-delay 3 --retry-connrefused -m 15 -X POST -H "Content-Type: application/json" -d "$json_data" "$api_address" 2>>"$log_file") || { echo -e "\\U0000274C [ERROR] API call to $api_address failed (host may be unconfined or API offline)" | tee -a "$log_file" >&2; exit 0; }; \
         [[ -z "$decrypted_key" || ! "$decrypted_key" =~ ^SWMKEY-1 ]] && { echo -e "\\U0000274C [ERROR] Invalid key ( $decrypted_key ) ( $json_data )" | tee -a "$log_file" >&2; exit 0; }; \
+        for _ in 1 2 3 4 5 6; do [[ -S "'"${user_runtime_dir}"'/docker.sock" ]] && break; sleep 2; done; \
         export DOCKER_HOST="unix://'"${user_runtime_dir}"'/docker.sock"; echo "$decrypted_key" | '"$docker_bin"'/docker swarm unlock 2>>"$log_file" || { echo -e "\\U0000274C [ERROR] Unlock failed using key ( key=${decrypted_key:0:12}*** )" | tee -a "$log_file" >&2; exit 0; }; \
         echo -e "\\U00002705 [INFO] Docker Unlock Success via API route $api_address" | tee -a "$log_file" >&2; exit 0; '\'' '
     awk -v post="$post_script" '/^ExecStart=/ {print; print post; next} 1' "$docker_service_file" > "${docker_service_file}.tmp" && mv "${docker_service_file}.tmp" "${docker_service_file}"
@@ -1551,6 +1583,7 @@ if [[ "$custom_docker_settings" == "true" ]]; then
                 echo "✅ [INFO] fetched API public key from $_api_url" | tee -a "$user_dir/.local/lib/docker/plugins/authz/authz.log" >&2
             else
                 echo "❌ [ERROR] could not fetch valid public key from ${internal_security_api:-none}" | tee -a "$user_dir/.local/lib/docker/plugins/authz/authz.log" >&2
+                rollback "NO_SECURITY_API"
             fi
         else
             echo "❌ [INFO] not setting up API unlocking, as security set to $internal_security." | tee -a "$user_dir/.local/lib/docker/plugins/authz/authz.log" >&2

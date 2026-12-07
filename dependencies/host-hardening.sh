@@ -517,6 +517,69 @@ apply_hardening() {
     echo "Sashimono host hardening applied."
 }
 
+# Fast idempotent check: if any AppArmor profile, drop-in, Yama sysctl, or API file permission
+# was deleted, unloaded, or altered, automatically re-applies hardening to restore confinement.
+ensure_hardening() {
+    local drift=()
+    local ptrace_scope="unavailable"
+    [ -r /proc/sys/kernel/yama/ptrace_scope ] && ptrace_scope=$(cat /proc/sys/kernel/yama/ptrace_scope 2>/dev/null || echo "unavailable")
+    [ -f "$SYSCTL_CONF" ] || drift+=("missing ${SYSCTL_CONF}")
+    [ "$ptrace_scope" = "3" ] || drift+=("ptrace_scope=${ptrace_scope}")
+
+    if apparmor_available; then
+        local tmp_api tmp_ssh
+        tmp_api=$(mktemp)
+        tmp_ssh=$(mktemp)
+        write_api_profile "$tmp_api"
+        write_ssh_profile "$tmp_ssh"
+
+        if [ ! -f "$API_PROFILE_PATH" ] || ! cmp -s "$tmp_api" "$API_PROFILE_PATH"; then
+            drift+=("api profile missing/modified")
+        fi
+        if [ ! -f "$SSH_PROFILE_PATH" ] || ! cmp -s "$tmp_ssh" "$SSH_PROFILE_PATH"; then
+            drift+=("ssh profile missing/modified")
+        fi
+        rm -f "$tmp_api" "$tmp_ssh"
+
+        if [ -r /sys/kernel/security/apparmor/profiles ]; then
+            grep -qx "${API_PROFILE_NAME} (enforce)" /sys/kernel/security/apparmor/profiles 2>/dev/null || drift+=("${API_PROFILE_NAME} not enforced")
+            grep -qx "${SSH_PROFILE_NAME} (enforce)" /sys/kernel/security/apparmor/profiles 2>/dev/null || drift+=("${SSH_PROFILE_NAME} not enforced")
+        else
+            drift+=("apparmor profiles unreadable")
+        fi
+
+        if command -v systemctl >/dev/null 2>&1; then
+            local unit main_pid unit_ctx
+            for unit in pm2-root.service evernode-api.service; do
+                if systemctl is-active --quiet "$unit" 2>/dev/null; then
+                    [ -f "/etc/systemd/system/${unit}.d/sashimono-apparmor.conf" ] || drift+=("${unit} drop-in missing")
+                    main_pid=$(systemctl show -p MainPID --value "$unit" 2>/dev/null || true)
+                    if [ -n "$main_pid" ] && [ "$main_pid" != "0" ] && [ -r "/proc/${main_pid}/attr/current" ]; then
+                        unit_ctx=$(tr -d '\0\r\n' < "/proc/${main_pid}/attr/current" 2>/dev/null || echo "unknown")
+                        [ "$unit_ctx" = "${API_PROFILE_NAME} (enforce)" ] || drift+=("${unit} unconfined")
+                    fi
+                fi
+            done
+        fi
+    fi
+
+    local api_file perm_str
+    for api_file in /home/evrpanel/evernode_api.js /home/evrpanel/evernode_api.db; do
+        if [ -f "$api_file" ]; then
+            perm_str=$(stat -c '%a %U:%G' "$api_file" 2>/dev/null || echo unknown)
+            [ "$perm_str" = "600 root:root" ] || drift+=("${api_file} perms ${perm_str}")
+        fi
+    done
+
+    if [ "${#drift[@]}" -eq 0 ]; then
+        echo "Sashimono host hardening already enforced (OK)."
+        return 0
+    fi
+
+    echo "Sashimono host hardening drift detected ($(join_comma_space "${drift[@]}")); re-applying..."
+    apply_hardening 0
+}
+
 remove_hardening() {
     echo "Removing Sashimono host hardening..."
 
@@ -657,6 +720,8 @@ if [ "$ACTION" = "apply" ]; then
     else
         apply_hardening 0
     fi
+elif [ "$ACTION" = "ensure" ]; then
+    ensure_hardening
 elif [ "$ACTION" = "close-sessions" ]; then
     close_unconfined_sessions 1
 elif [ "$ACTION" = "remove" ]; then
@@ -664,6 +729,6 @@ elif [ "$ACTION" = "remove" ]; then
 elif [ "$ACTION" = "status" ]; then
     show_status
 else
-    echo "Usage: $0 [apply [--close-sessions]|close-sessions|status|remove]" >&2
+    echo "Usage: $0 [apply [--close-sessions]|ensure|close-sessions|status|remove]" >&2
     exit 1
 fi

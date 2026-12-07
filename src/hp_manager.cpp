@@ -382,6 +382,8 @@ namespace hp
             return "reputation_slot_reserved";
         if (raw_code == "NO_AUTHZ_PLUGIN")
             return "missing_authz_plugin";
+        if (raw_code == "NO_SECURITY_API")
+            return "no_security_api";
         if (raw_code == "NO_ACME")
             return "custom_domain_unsupported";
         if (raw_code == "QUOTA_OFF")

@@ -72,7 +72,7 @@ Duplicate internal TCP or UDP ports fail installation with `INVALID_IMAGE_SETTIN
 | `--swarm--false` | `false` (default Swarm on) | Run as a standalone Docker container instead of a Swarm service |
 | `--readonly--true` | `true` (default `false`) | Mount container root filesystem read-only (`--read-only`) |
 | `--contract--false` | `false`, `true` (default), or custom command | HotPocket `run /contract` is enabled by default (even with other `--` switches); pass `false` to use the Docker image's own default `ENTRYPOINT`/`CMD`, or pass a custom decoded command |
-| `--seclevel--<level>` | `none`, `low`, `mid`, `high` | Set AuthZ & Swarm `--autolock` security level (replaces legacy `--sec--<level>`; `--security--<level>` is also accepted) |
+| `--seclevel--<level>` | `none`, `low`, `mid`, `high` | Set AuthZ & Swarm `--autolock` security level (replaces legacy `--sec--<level>`; `--security--<level>` is also accepted). Default auto-detects `mid` on evrPanel hosts or `low` on stock hosts; explicit `mid` / `high` require a working unlock API (`NO_SECURITY_API` if absent) |
 | `--securityapi--<url>` | Public HTTPS FQDN URL | Custom Swarm auto-unlock public-key API endpoint (must resolve strictly to globally routable IPs; validated with TLS cert verification and pinned via `--resolve`) |
 
 > **Host `NET_ADMIN` policy:** Docker Swarm containers do **not** receive `NET_ADMIN` by default. Hosts that wish to grant `NET_ADMIN` to Swarm instances must opt in via `docker.allow_net_admin: true` in `/etc/sashimono/sa.cfg` (or `evernode config instance netadmin true` — takes effect immediately for new instances without a reboot).

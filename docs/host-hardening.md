@@ -25,9 +25,11 @@ Both **Ubuntu 24.04** (AppArmor 4.0 `abi <abi/4.0>`) and **Ubuntu 20.04** (legac
 - Uses **`ix`** (inherit confinement) rather than `pix`, preventing child binaries from escaping into Ubuntu 24.04 `unconfined` profiles.
 - Allows routine host administration (`apt`, `systemctl`, `evernode update`, `sashi logs`, `certbot`, uninstall) while denying casual/accidental root snooping of `/proc/<pid>/root/**`, `/proc/<pid>/mem`, `/proc/<pid>/environ`, `/run/secrets/**`, Swarm Raft WAL/snapshots, `nsenter`, `gdb`, `gcore`, `strace`, `/proc/kcore`, `/dev/mem`, and `/dev/kmem`.
 
-### 1.3 Irreversible Yama `ptrace` Lock
+### 1.3 Irreversible Yama `ptrace` Lock (Persisted & Self-Healing Before Unlock)
 - Persists `kernel.yama.ptrace_scope = 3` in `/etc/sysctl.d/99-sashimono-hardening.conf` and applies it immediately via `sysctl`.
-- Once set to `3`, the Linux kernel blocks `ptrace` attachment across **all** processes (including root) and cannot be lowered until the next reboot.
+- Once set to `3`, the Linux kernel blocks `ptrace` attachment across **all** processes (including `root`) — **not even `root` can lower it while the host is running**; only a full system reboot resets the kernel setting.
+- On a **normal reboot**, `/etc/sysctl.d/99-sashimono-hardening.conf` and `/etc/apparmor.d/sashimono-*` automatically re-apply at boot.
+- Before unlocking any Swarm `--autolock` container (`--seclevel--mid` / `--seclevel--high`), Docker's inline `ExecStartPost` unlock check and `/api-swarmunlock` verify confinement (`AppArmor` + `ptrace_scope = 3` + enforced profiles) and attempt an inline repair (`host-hardening.sh ensure`) if anything drifted or was deleted. If the host remains unconfined (e.g. booted with `apparmor=0`), **Docker Swarm stays locked** (containers stopped, RAM cleared, `/run/secrets/*` encrypted on disk) and both `--seclevel--mid` auto-unlock and `--seclevel--high` HashCheck refuse to unlock it.
 
 ### 1.4 API File Permissions
 - Locks `/home/evrpanel/evernode_api.js` and legacy `/home/evrpanel/evernode_api.db` (if present) to `0600 root:root` so unprivileged `sashi*` users cannot read them.
@@ -46,6 +48,7 @@ Run as `root` via the `evernode hosthardening` CLI (or directly via `/usr/bin/sa
 |---|---|
 | `evernode hosthardening status` | Reports AppArmor status, loaded profiles, API unit confinement, Yama `ptrace_scope`, current shell context, exact open unconfined SSH/TTY counts (`X open ssh, Y open tty` with PIDs & devices), profile SHA-256 hashes, API file perms, and a clear `Overall Status: OK` or `ATTENTION REQUIRED` verdict. |
 | `evernode hosthardening apply` | Applies Yama sysctl, API file perms, and both AppArmor profiles; confines `pm2-root`/`evernode-api` and `sshd`; auto-closes any **other** stale/background unconfined SSH or TTY sessions while leaving the caller's own active shell alive (safe during `evernode update`). |
+| `evernode hosthardening ensure` | Fast idempotent repair check (also triggered inline before `--seclevel--mid` Swarm unlock if drift is detected): no-ops when already enforced, or automatically regenerates and re-enforces any deleted/altered AppArmor profile, drop-in, or sysctl. |
 | `evernode hosthardening close-sessions` | Force-closes **all** open unconfined SSH and TTY sessions, including the caller's own unconfined shell (after a clean 2-second grace delay so output prints before dropping back to the `login:` prompt). |
 | `evernode hosthardening apply --close-sessions` | Runs `apply` and then force-closes all open unconfined sessions including the caller's current shell (alias: `-f`). |
 | `evernode hosthardening remove` | Prompts for confirmation, then unloads and deletes the Sashimono AppArmor profiles, removes systemd drop-ins and `/etc/sysctl.d/99-sashimono-hardening.conf`, and restarts affected services (`ptrace_scope` resets on next reboot). |

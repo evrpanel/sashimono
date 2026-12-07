@@ -2899,6 +2899,10 @@ WantedBy=timers.target" >/etc/systemd/system/$EVERNODE_AUTO_UPDATE_SERVICE.timer
                 echo "Invalid option '$3'. Usage: evernode hosthardening apply [--close-sessions]" && exit 1
             fi
             "$hardening_script" apply "$3" || exit 1
+        elif [ "$2" == "ensure" ]; then
+            [ "$EUID" -ne 0 ] && echo "Please run with root privileges (sudo)." && exit 1
+            [ ! -x "$hardening_script" ] && echo "Host hardening helper not found at $hardening_script. Run 'evernode update' to install it." && exit 1
+            "$hardening_script" ensure || exit 1
         elif [ "$2" == "close-sessions" ]; then
             [ "$EUID" -ne 0 ] && echo "Please run with root privileges (sudo)." && exit 1
             [ ! -x "$hardening_script" ] && echo "Host hardening helper not found at $hardening_script. Run 'evernode update' to install it." && exit 1
@@ -2914,6 +2918,7 @@ WantedBy=timers.target" >/etc/systemd/system/$EVERNODE_AUTO_UPDATE_SERVICE.timer
             \nSupported commands:
             \nstatus - View host hardening status, AppArmor profiles, SHA-256 hashes, and open unconfined sessions.
             \napply [--close-sessions] - Apply AppArmor profiles, Yama ptrace lock, and API file permissions.
+            \nensure - Check for deleted/unloaded profiles or sysctl drift and automatically re-apply if needed.
             \nclose-sessions - Force-close all open unconfined SSH and TTY console sessions.
             \nremove - Unload and remove Sashimono AppArmor profiles and hardening sysctl config."
             [ "$2" == "help" ] && exit 0
