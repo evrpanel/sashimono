@@ -1506,7 +1506,7 @@ sudo -H -u "$user" test -d "$user_dir/$contract_dir" || exit 0
     cat "$sashi_meta_dir/env.vars" &&
         echo "DISK_USED_BYTES=\$((disk_used_kb * 1024))" &&
         echo "DISK_FREE_BYTES=\$((($disk - disk_used_kb) * 1024))"
-} | sudo -H -u "$user" sh -c 'umask 022; tmp=\$(mktemp "\$1/.env.vars.XXXXXX") || exit 1; if cat > "\$tmp"; then mv -fT "\$tmp" "\$1/env.vars"; else rm -f "\$tmp"; exit 1; fi' _ "$user_dir/$contract_dir"
+} | sudo -H -u "$user" sh -c 'umask 022; tmp=\$(mktemp "\$1/.env.vars.XXXXXX") || exit 1; if cat > "\$tmp" && chmod 0644 "\$tmp"; then mv -fT "\$tmp" "\$1/env.vars"; else rm -f "\$tmp"; exit 1; fi' _ "$user_dir/$contract_dir"
 EOF_ENV_UPD
 chmod 0700 "$sashi_meta_dir/env_vars_update.sh"
 
