@@ -1,3 +1,41 @@
+## How to Install or Update (`evrpanel/sashimono` Releases)
+
+> Releases built from this repository automatically configure `setup.sh` to download verified release assets (`installer.tar.gz`, `setup-jshelper.tar.gz`) from `evrpanel/sashimono` while keeping Evernode registry/license definitions on `EvernodeXRPL/evernode-resources`.
+
+### Upgrade an Existing Evernode Host (from `v1.0.0` or earlier `-ep` builds)
+
+Preserves your host account, configuration, and running contract instances:
+
+```bash
+curl -fsSL https://github.com/evrpanel/sashimono/releases/download/v1.0.1-ep5/setup.sh -o /tmp/setup.sh
+sudo bash /tmp/setup.sh update
+```
+
+- **Non-interactive / quiet upgrade:** `sudo bash /tmp/setup.sh update -q`
+- **Verify release checksum first (optional):**
+  ```bash
+  curl -fsSL https://github.com/evrpanel/sashimono/releases/download/v1.0.1-ep5/SHA256SUMS -o /tmp/SHA256SUMS
+  (cd /tmp && sha256sum -c --ignore-missing SHA256SUMS)
+  ```
+- **Subsequent updates:** After upgrading once, `/usr/bin/evernode` tracks this release channel automatically, so future updates only require:
+  ```bash
+  sudo evernode update
+  ```
+  *(To pin a specific tag: `sudo RELEASE_TAG=v1.0.1-ep5 evernode update`.)*
+
+### Fresh Host Install (Ubuntu 20.04 / 22.04 / 24.04 LTS — 24.04 Recommended)
+
+```bash
+curl -fsSL https://github.com/evrpanel/sashimono/releases/download/v1.0.1-ep5/setup.sh -o /tmp/setup.sh
+sudo bash /tmp/setup.sh install
+```
+
+### Verify Host Hardening After Install / Upgrade
+
+```bash
+sudo evernode hosthardening status
+```
+
 # Sashimono Agent
 
 ## What's here?
